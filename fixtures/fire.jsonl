@@ -1,0 +1,9 @@
+{"type":"event","event":{"id":"n","source":"loom.console","native":"n","revision":1,"project":"glaze","scope":"kiln","kind":"note","role":"user","effective":1,"seen":1,"text":"Indigo rim photos from the summer exhibition."}}
+{"type":"event","event":{"id":"u","source":"loom.console","native":"u","revision":1,"project":"glaze","scope":"kiln","kind":"note","role":"user","effective":1,"seen":1,"text":"Indigo thread used for packaging."}}
+{"type":"event","event":{"id":"x","source":"loom.console","native":"x","revision":1,"project":"glass","scope":"kiln","kind":"note","role":"user","effective":1,"seen":1,"text":"Indigo rim finish for the cobalt bowls?"}}
+{"type":"event","event":{"id":"k","source":"loom.console","native":"k","revision":1,"project":"glaze","scope":"store","kind":"note","role":"user","effective":1,"seen":1,"text":"Indigo rim finish for the cobalt bowls?"}}
+{"type":"event","event":{"id":"q","source":"loom.console","native":"q","revision":1,"project":"glaze","scope":"*","kind":"question","role":"assistant","effective":1,"seen":1,"text":"Indigo rim finish for the cobalt bowls?"}}
+{"type":"event","event":{"id":"g","source":"forge.git","native":"g","revision":1,"project":"glaze","scope":"kiln","kind":"commit","role":"author","effective":1,"seen":1,"text":"Add matte sample.","cites":["q"]}}
+{"type":"event","event":{"id":"h","source":"forge.review","native":"h","revision":1,"project":"glaze","scope":"kiln","kind":"review","role":"user","effective":1,"seen":1,"text":"Looks correct.","cites":["g"]}}
+{"type":"witness","id":"h","actor":"owner","delivery":"direct","seen":2}
+{"type":"event","event":{"id":"j","source":"forge.merge","native":"j","revision":1,"project":"glaze","scope":"kiln","kind":"merge","role":"bot","effective":1,"seen":1,"text":"Merged.","cites":["h"]}}

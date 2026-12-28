@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check the input manifest and identify the tested tree
+        run: |
+          git rev-parse HEAD 'HEAD^{tree}'
+          sha256sum --check fixtures/SHA256SUMS
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Verify formatting, lint and run offline tests
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
