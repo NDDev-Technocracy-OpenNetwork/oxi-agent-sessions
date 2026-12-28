@@ -1,0 +1,201 @@
+[
+  {
+    "name": "dawn",
+    "anchor": {
+      "text": "indigo rim finish"
+    },
+    "project": "glaze",
+    "scope": "kiln",
+    "valid_at": 9,
+    "known_at": 9,
+    "status": "supported",
+    "current": "a",
+    "required": [
+      "q",
+      "a"
+    ]
+  },
+  {
+    "name": "sand",
+    "anchor": {
+      "text": "indigo rim finish"
+    },
+    "project": "glaze",
+    "scope": "kiln",
+    "valid_at": 9,
+    "known_at": 9,
+    "status": "unknown",
+    "current": null,
+    "required": [
+      "q",
+      "a"
+    ]
+  },
+  {
+    "name": "water",
+    "anchor": {
+      "text": "indigo rim finish"
+    },
+    "project": "glaze",
+    "scope": "kiln",
+    "valid_at": 9,
+    "known_at": 9,
+    "status": "supported",
+    "current": "b",
+    "required": [
+      "a",
+      "b",
+      "q"
+    ]
+  },
+  {
+    "name": "clay",
+    "anchor": {
+      "id": "a"
+    },
+    "project": "glaze",
+    "scope": "kiln",
+    "valid_at": 9,
+    "known_at": 4,
+    "status": "supported",
+    "current": "a",
+    "required": [
+      "q",
+      "a"
+    ]
+  },
+  {
+    "name": "ash",
+    "anchor": {
+      "id": "a"
+    },
+    "project": "glaze",
+    "scope": "kiln",
+    "valid_at": 9,
+    "known_at": 9,
+    "status": "conflict",
+    "current": null,
+    "required": [
+      "a",
+      "q",
+      "b"
+    ]
+  },
+  {
+    "name": "salt",
+    "anchor": {
+      "id": "a"
+    },
+    "project": "glaze",
+    "scope": "kiln",
+    "valid_at": 2,
+    "known_at": 9,
+    "status": "supported",
+    "current": "c",
+    "required": [
+      "a",
+      "q",
+      "c"
+    ]
+  },
+  {
+    "name": "tide",
+    "anchor": {
+      "text": "indigo rim finish"
+    },
+    "project": "glaze",
+    "scope": "kiln",
+    "valid_at": 9,
+    "known_at": 9,
+    "status": "supported",
+    "current": "a",
+    "required": [
+      "q",
+      "a"
+    ]
+  },
+  {
+    "name": "wind",
+    "anchor": {
+      "id": "a"
+    },
+    "project": "glaze",
+    "scope": "kiln",
+    "valid_at": 9,
+    "known_at": 4,
+    "status": "unknown",
+    "current": null,
+    "required": [
+      "q",
+      "a"
+    ]
+  },
+  {
+    "name": "ice",
+    "anchor": {
+      "id": "q"
+    },
+    "project": "glaze",
+    "scope": "store",
+    "valid_at": 9,
+    "known_at": 9,
+    "status": "supported",
+    "current": "a",
+    "required": [
+      "q",
+      "a"
+    ]
+  },
+  {
+    "name": "fire",
+    "anchor": {
+      "id": "j"
+    },
+    "project": "glaze",
+    "scope": "kiln",
+    "valid_at": 9,
+    "known_at": 9,
+    "status": "unknown",
+    "current": null,
+    "required": [
+      "q",
+      "g",
+      "h",
+      "j"
+    ]
+  },
+  {
+    "name": "pearl",
+    "anchor": {
+      "id": "p"
+    },
+    "project": "glaze",
+    "scope": "kiln",
+    "valid_at": 9,
+    "known_at": 9,
+    "status": "supported",
+    "current": "a",
+    "required": [
+      "q",
+      "a",
+      "p"
+    ]
+  },
+  {
+    "name": "stone",
+    "anchor": {
+      "text": "indigo rim finish"
+    },
+    "project": "glaze",
+    "scope": "kiln",
+    "valid_at": 9,
+    "known_at": 9,
+    "status": "conflict",
+    "current": null,
+    "required": [
+      "q",
+      "a",
+      "b"
+    ]
+  }
+]
