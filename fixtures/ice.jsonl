@@ -1,0 +1,10 @@
+{"type":"event","event":{"id":"n","source":"loom.console","native":"n","revision":1,"project":"glaze","scope":"kiln","kind":"note","role":"user","effective":1,"seen":1,"text":"Indigo rim photos from the summer exhibition."}}
+{"type":"event","event":{"id":"u","source":"loom.console","native":"u","revision":1,"project":"glaze","scope":"kiln","kind":"note","role":"user","effective":1,"seen":1,"text":"Indigo thread used for packaging."}}
+{"type":"event","event":{"id":"x","source":"loom.console","native":"x","revision":1,"project":"glass","scope":"kiln","kind":"note","role":"user","effective":1,"seen":1,"text":"Indigo rim finish for the cobalt bowls?"}}
+{"type":"event","event":{"id":"k","source":"loom.console","native":"k","revision":1,"project":"glaze","scope":"store","kind":"note","role":"user","effective":1,"seen":1,"text":"Indigo rim finish for the cobalt bowls?"}}
+{"type":"event","event":{"id":"q","source":"loom.console","native":"q","revision":1,"project":"glaze","scope":"*","kind":"question","role":"assistant","effective":1,"seen":1,"text":"Indigo rim finish for the cobalt bowls?"}}
+{"type":"event","event":{"id":"a","source":"mill.chat","native":"paint","revision":1,"project":"glaze","scope":"*","kind":"reply","role":"user","effective":2,"seen":2,"text":"Use a matte rim.","reply_to":"q"}}
+{"type":"witness","id":"a","actor":"owner","delivery":"direct","seen":2}
+{"type":"event","event":{"id":"b","source":"dock.chat","native":"paint","revision":1,"project":"glaze","scope":"kiln","kind":"reply","role":"user","effective":4,"seen":5,"text":"Change to satin.","reply_to":"q","supersedes":"a"}}
+{"type":"witness","id":"b","actor":"owner","delivery":"direct","seen":5}
+{"type":"withdraw","id":"b"}
