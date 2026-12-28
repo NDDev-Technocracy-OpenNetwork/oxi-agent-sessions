@@ -19,7 +19,7 @@ pub const MAX_LINE: usize = 64 * 1024;
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Record {
     Event {
-        event: Event,
+        event: Box<Event>,
     },
     Witness {
         id: String,
@@ -185,7 +185,12 @@ struct View {
 }
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(hex, "{byte:02x}").expect("writing to a string");
+    }
+    hex
 }
 
 impl Snapshot {
@@ -201,15 +206,15 @@ impl Snapshot {
         {
             return Err(Error::StaleGeneration);
         }
-        if request.project.is_empty()
-            || request.scope.is_empty()
-            || request.scope == "*"
+        if !replay::identifier(&request.project)
+            || !replay::identifier(&request.scope)
             || request.max_reads == 0
             || request.max_reads > MAX_RECORDS
             || request.max_bytes < 2
             || request.max_bytes > MAX_INPUT
             || match &request.anchor {
-                Anchor::Text(s) | Anchor::Id(s) => s.trim().is_empty() || s.len() > MAX_TEXT,
+                Anchor::Id(id) => !replay::identifier(id),
+                Anchor::Text(s) => s.trim().is_empty() || s.len() > MAX_TEXT,
             }
         {
             return Err(Error::InvalidQuery);
