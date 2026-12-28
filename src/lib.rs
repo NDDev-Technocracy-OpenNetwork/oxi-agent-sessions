@@ -5,6 +5,7 @@
 
 mod query;
 mod replay;
+mod wire;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,7 +17,7 @@ pub const MAX_TEXT: usize = 8192;
 pub const MAX_INPUT: usize = 8 * 1024 * 1024;
 pub const MAX_LINE: usize = 64 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Record {
     Event {
@@ -74,6 +75,7 @@ pub struct Event {
     pub revision: u32,
     pub project: String,
     pub scope: String,
+    #[serde(deserialize_with = "wire::label")]
     pub kind: Kind,
     pub role: String,
     pub effective: u64,

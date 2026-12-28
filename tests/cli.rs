@@ -133,3 +133,31 @@ fn a_changed_generation_is_an_error_but_a_gap_is_a_response() {
         assert_eq!(response.work.evidence_bytes, 2);
     }
 }
+
+#[test]
+fn require_named_records_and_plain_string_witness_labels() {
+    let exchange = DAWN
+        .lines()
+        .filter(|line| !line.contains("\"type\":\"witness\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for bad in [
+        r#"["witness","a","owner","direct",2]"#,
+        r#"{"type":"witness","id":"a","actor":{"owner":null},"delivery":"direct","seen":2}"#,
+        r#"{"type":"witness","id":"a","actor":"owner","delivery":{"direct":null},"seen":2}"#,
+        r#"{"type":{"witness":null},"id":"a","actor":"owner","delivery":"direct","seen":2}"#,
+        r#"{"type":"witness","id":"a","actor":"owner","actor":"tool","delivery":"direct","seen":2}"#,
+        r#"["withdraw","a"]"#,
+        r#"{"type":"event","event":["b","other","b",1,"glaze","kiln","note","user",1,1,"hello"]}"#,
+    ] {
+        assert!(serde_json::from_str::<oxi_agent_sessions::Record>(bad).is_err());
+        reject(
+            TRACE,
+            format!("{exchange}\n{bad}\n").as_bytes(),
+            "invalid_input",
+        );
+    }
+    let malformed = DAWN.replace("\"kind\":\"reply\"", "\"kind\":{\"reply\":null}");
+    assert_ne!(malformed, DAWN);
+    reject(TRACE, malformed.as_bytes(), "invalid_input");
+}
