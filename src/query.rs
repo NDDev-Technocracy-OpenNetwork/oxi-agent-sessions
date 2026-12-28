@@ -9,10 +9,10 @@ fn origin<'a>(view: &'a View, id: &str) -> Option<&'a str> {
     Some(event.mirror_of.as_deref().unwrap_or(&event.id))
 }
 
-fn originals(view: &View) -> impl Iterator<Item = &Event> {
+fn originals<'a>(view: &'a View<'_>) -> impl Iterator<Item = &'a Event> {
     view.rows
         .values()
-        .map(|row| &row.event)
+        .map(|row| row.event.as_ref())
         .filter(|event| event.mirror_of.is_none())
 }
 
@@ -38,7 +38,7 @@ fn candidates<'a>(view: &'a View, anchor: &Anchor) -> Vec<&'a str> {
     ranked.into_iter().map(|(_, id)| id).collect()
 }
 
-fn links(view: &View) -> BTreeMap<&str, BTreeSet<&str>> {
+fn links<'a>(view: &'a View<'_>) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
     let mut edges = BTreeMap::<&str, BTreeSet<&str>>::new();
     for event in originals(view) {
         let id = event.id.as_str();
@@ -101,15 +101,16 @@ pub(super) fn evaluate(view: &View, request: &Request, generation: &str) -> Resp
         }
         // Charge the attempted read even when this citation does not fit.
         response.work.reads += 1;
-        let row = &view.rows[id];
-        let encoded = serde_json::to_vec(row).expect("citation has only JSON-compatible fields");
+        let citation = view.rows[id].materialize();
+        let encoded =
+            serde_json::to_vec(&citation).expect("citation has only JSON-compatible fields");
         let added = encoded.len() + usize::from(!response.evidence.is_empty());
         if response.work.evidence_bytes + added > request.max_bytes {
             response.gap = Some("byte_limit".into());
             return response;
         }
         response.work.evidence_bytes += added;
-        response.evidence.push(row.clone());
+        response.evidence.push(citation);
         if blocked.contains(id) {
             response.gap = Some("missing_evidence".into());
         }
@@ -237,11 +238,21 @@ mod tests {
         }
     }
 
-    fn view(rows: impl IntoIterator<Item = Citation>) -> View {
+    fn view(rows: impl IntoIterator<Item = Citation>) -> View<'static> {
         View {
             rows: rows
                 .into_iter()
-                .map(|row| (row.event.id.clone(), row))
+                .map(|row| {
+                    (
+                        row.event.id.clone(),
+                        Visible {
+                            event: Cow::Owned(row.event),
+                            actor: row.actor,
+                            delivery: row.delivery,
+                            witnessed_at: row.witnessed_at,
+                        },
+                    )
+                })
                 .collect(),
             blocked: BTreeSet::new(),
         }
@@ -354,6 +365,36 @@ mod tests {
         assert!(!result.complete);
         assert_eq!(result.status, Status::Unknown);
         assert!(result.gap.is_some() && result.current.is_none());
+    }
+
+    #[test]
+    fn materialization_starts_only_after_a_read_is_charged() {
+        let records: Vec<Record> = include_str!("../fixtures/fire.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let mut snapshot = Snapshot::default();
+        snapshot.apply(&records).unwrap();
+        for mode in [Mode::Search, Mode::Trace] {
+            for (reads, bytes, attempts) in [(1, 8192, 0), (2, 2, 1), (2, 8192, 1)] {
+                let request = Request {
+                    project: "glaze".into(),
+                    scope: "kiln".into(),
+                    mode,
+                    max_reads: reads,
+                    max_bytes: bytes,
+                    ..trace("j")
+                };
+                MATERIALIZED.set(0);
+                let result = snapshot.query(&request).unwrap();
+                assert_eq!(result.work.scanned, 6);
+                assert_eq!(MATERIALIZED.get(), attempts);
+                assert_eq!(result.work.reads, attempts + 1);
+                if attempts == 0 || bytes == 2 {
+                    assert!(result.evidence.is_empty());
+                }
+            }
+        }
     }
 
     #[test]

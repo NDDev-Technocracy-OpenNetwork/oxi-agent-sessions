@@ -171,7 +171,7 @@ impl Snapshot {
         Ok(())
     }
 
-    pub(super) fn view(&self, request: &Request) -> View {
+    pub(super) fn view(&self, request: &Request) -> View<'_> {
         let (hidden, predecessors) = self.suppression(request);
         let visible: Events<'_> = self
             .events
@@ -188,8 +188,16 @@ impl Snapshot {
         let mut rows = BTreeMap::new();
         let mut blocked = BTreeSet::new();
         for (id, original) in visible {
-            let mut event = original.clone();
-            let complete = remap(&mut event, &roots);
+            let mut event = Cow::Borrowed(original);
+            let rewrite = original
+                .reply_to
+                .iter()
+                .chain(&original.corrects)
+                .chain(&original.supersedes)
+                .chain(&original.mirror_of)
+                .chain(&original.cites)
+                .any(|id| roots.get(id.as_str()).copied() != Some(id.as_str()));
+            let complete = !rewrite || remap(event.to_mut(), &roots);
             if !complete || predecessors.contains(id) {
                 blocked.insert(id.to_owned());
             }
@@ -201,10 +209,7 @@ impl Snapshot {
             };
             rows.insert(
                 id.to_owned(),
-                Citation {
-                    start: 0,
-                    end: event.text.len(),
-                    sha256: digest(event.text.as_bytes()),
+                Visible {
                     event,
                     actor,
                     delivery,
@@ -363,7 +368,7 @@ mod tests {
         assert_eq!(replay.generation(), split.generation());
         assert_eq!(replay.generation().len(), 64);
         let early = replay.view(&request());
-        let citation = &early.rows["a"];
+        let citation = early.rows["a"].materialize();
         assert_eq!(
             (citation.actor, citation.delivery, citation.witnessed_at),
             (Actor::Unknown, Delivery::Unknown, None)

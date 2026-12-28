@@ -8,6 +8,7 @@ mod replay;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_RECORDS: usize = 4096;
@@ -179,9 +180,39 @@ pub struct Snapshot {
 
 // The replay layer owns visibility. A missing dependency never carries an ID
 // into a response. A blocked predecessor cannot regain authority.
-struct View {
-    rows: BTreeMap<String, Citation>,
+struct View<'a> {
+    rows: BTreeMap<String, Visible<'a>>,
     blocked: BTreeSet<String>,
+}
+
+// View construction can borrow the original event unless a link needs
+// redaction or normalization. Only a charged attempt builds a citation.
+struct Visible<'a> {
+    event: Cow<'a, Event>,
+    actor: Actor,
+    delivery: Delivery,
+    witnessed_at: Option<u64>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static MATERIALIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Visible<'_> {
+    fn materialize(&self) -> Citation {
+        #[cfg(test)]
+        MATERIALIZED.set(MATERIALIZED.get() + 1);
+        Citation {
+            event: self.event.as_ref().clone(),
+            actor: self.actor,
+            delivery: self.delivery,
+            witnessed_at: self.witnessed_at,
+            start: 0,
+            end: self.event.text.len(),
+            sha256: digest(self.event.text.as_bytes()),
+        }
+    }
 }
 
 fn digest(bytes: &[u8]) -> String {
