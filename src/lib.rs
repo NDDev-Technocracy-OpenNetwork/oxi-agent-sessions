@@ -3,6 +3,7 @@
 //! A snapshot contains one caller's complete authorized input. No discovery,
 //! network, durable storage or identity verification happens here.
 
+pub mod codex;
 mod query;
 mod replay;
 mod wire;
