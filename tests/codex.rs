@@ -1,0 +1,710 @@
+//! The caller supplies the reference independently. Only byte equality is tested.
+
+use oxi_agent_sessions::codex::{Binding, Candidate, Gap, MAX_FILE_BYTES, Offsets, check_bytes};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
+use std::io::{self, Write as _};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_oxi-agent-sessions");
+const VERIFY: &str = "verify-codex";
+const ORIGIN: &str = "press:ochre.7_A-3";
+const SESSION: &str = "da7e58d1-46c0-4afe-901d-3e22d855644a";
+const MESSAGE: &str = "petal:2.a_B";
+const META: &str = r#"{"timestamp":"2024-02-29T06:07:08.009Z","type":"session_meta","payload":{"id":"da7e58d1-46c0-4afe-901d-3e22d855644a","session_id":"da7e58d1-46c0-4afe-901d-3e22d855644a","cwd":"/studio/saffron"}}"#;
+const QUESTION: &str = r#"{"timestamp":"2024-02-29T06:07:09Z","type":"response_item","payload":{"type":"message","id":"bud-1","role":"user","content":[{"type":"input_text","text":"iris-雪?"}]}}"#;
+const REPLY: &str = r#"{"timestamp":"2024-02-29T06:07:10Z","type":"response_item","payload":{"type":"message","id":"petal:2.a_B","role":"assistant","content":[{"type":"output_text","text":"iris-雪|\uD83C\uDF3F\n\"\\\/\u00e9|iris-雪\t"}]}}"#;
+const DECODED: &str = "iris-雪|🌿\n\"\\/é|iris-雪\t";
+
+fn document() -> String {
+    format!("{META}\n{QUESTION}\n{REPLY}\n")
+}
+
+fn hash(bytes: &[u8]) -> String {
+    let mut result = String::with_capacity(64);
+    for octet in Sha256::digest(bytes) {
+        write!(result, "{octet:02x}").unwrap();
+    }
+    result
+}
+
+fn reference(file: &[u8]) -> Binding {
+    Binding {
+        origin: ORIGIN.into(),
+        revision: 7,
+        session: SESSION.into(),
+        message: MESSAGE.into(),
+        role: "assistant".into(),
+        line: 3,
+        start: 20,
+        end: 28,
+        file_sha256: hash(file),
+        content_sha256: hash(DECODED.as_bytes()),
+        span_sha256: hash("iris-雪".as_bytes()),
+    }
+}
+
+fn source(bytes: &[u8]) -> Candidate<'_> {
+    Candidate {
+        origin: ORIGIN,
+        revision: 7,
+        bytes,
+    }
+}
+
+// Build the request on the caller side, independent of how Binding is read.
+fn header(b: &Binding) -> Value {
+    json!({
+        "schema": 1,
+        "binding": {
+            "origin": b.origin, "revision": b.revision, "session": b.session,
+            "message": b.message, "role": b.role, "line": b.line,
+            "start": b.start, "end": b.end, "file_sha256": b.file_sha256,
+            "content_sha256": b.content_sha256, "span_sha256": b.span_sha256
+        },
+        "candidates": [{"origin": ORIGIN, "revision": 7}]
+    })
+}
+
+fn spawn(args: &[&str]) -> Child {
+    Command::new(BIN)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn run(args: &[&str], input: &[u8]) -> Output {
+    let mut child = spawn(args);
+    if let Err(error) = child.stdin.take().unwrap().write_all(input) {
+        // A rejected header can close the pipe before the body is written.
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn request(first_line: &str, file: &[u8]) -> Output {
+    run(&[VERIFY], &[first_line.as_bytes(), b"\n", file].concat())
+}
+
+fn check_output(output: &Output, code: i32) {
+    assert_eq!(output.status.code(), Some(code));
+    for stream in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        for marker in [
+            ORIGIN,
+            SESSION,
+            MESSAGE,
+            "iris",
+            "雪",
+            "saffron",
+            "bud-1",
+            "secret-ink",
+        ] {
+            assert!(!text.contains(marker), "echoed input marker {marker}");
+        }
+    }
+    if code == 0 || code == 1 {
+        assert!(output.stderr.is_empty());
+    }
+}
+
+fn response(output: Output, code: i32, expected: Value) {
+    check_output(&output, code);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        expected
+    );
+}
+
+fn unknown(output: Output, reason: &str) {
+    response(
+        output,
+        1,
+        json!({"schema":1, "status":"unknown", "reason":reason}),
+    );
+}
+
+fn matched(b: &Binding, file: &[u8], raw: [usize; 2]) {
+    let decoded = [b.start, b.end];
+    assert_eq!(
+        check_bytes(b, &[source(file)]),
+        Ok(Offsets {
+            line: b.line,
+            decoded,
+            raw
+        })
+    );
+    response(
+        request(&header(b).to_string(), file),
+        0,
+        json!({
+            "schema":1, "status":"bytes_match", "line":b.line, "decoded":decoded, "raw":raw
+        }),
+    );
+}
+
+#[test]
+fn offsets_follow_the_bound_occurrence_across_escapes_and_repeated_text() {
+    let file = document();
+    let bytes = file.as_bytes();
+    // Row starts are 0, 195 and 364. The second reply occurrence has
+    // 20 decoded prefix bytes but 36 source bytes after the opening quote.
+    for range in [349..357, 530..538, 566..574] {
+        assert_eq!(&file[range], "iris-雪");
+    }
+    let mut b = reference(bytes);
+    matched(&b, bytes, [566, 574]);
+    b.start = 0;
+    b.end = 8;
+    matched(&b, bytes, [530, 538]);
+    b.message = "bud-1".into();
+    b.role = "user".into();
+    b.line = 2;
+    b.content_sha256 = hash("iris-雪?".as_bytes());
+    matched(&b, bytes, [349, 357]);
+    let text_first = file.replace(
+        r#""type":"input_text","text":"iris-雪?""#,
+        r#""text":"iris-雪?","type":"input_text""#,
+    );
+    b.file_sha256 = hash(text_first.as_bytes());
+    matched(&b, text_first.as_bytes(), [329, 337]);
+
+    let shorter = file.replace(r"\uD83C\uDF3F", "🌿").replace(r"\u00e9", "é");
+    matched(
+        &reference(shorter.as_bytes()),
+        shorter.as_bytes(),
+        [554, 562],
+    );
+}
+
+#[test]
+fn a_whole_text_span_preserves_the_supplied_unicode_spelling() {
+    let text = "e\u{301}";
+    let question = QUESTION.replace("iris-雪?", text);
+    let file = format!("{META}\n{question}\n");
+    let bytes = file.as_bytes();
+    let mut b = Binding {
+        line: 2,
+        message: "bud-1".into(),
+        role: "user".into(),
+        start: 0,
+        end: 3,
+        content_sha256: hash(text.as_bytes()),
+        span_sha256: hash(text.as_bytes()),
+        ..reference(bytes)
+    };
+    matched(&b, bytes, [349, 352]);
+    b.span_sha256 = hash("é".as_bytes());
+    assert_eq!(check_bytes(&b, &[source(bytes)]), Err(Gap::Mismatch));
+}
+
+#[test]
+fn a_decoded_match_cannot_borrow_literal_bytes_from_elsewhere() {
+    let escaped = document().replace("|iris-雪", r"|\u0069ris-雪");
+    let bytes = escaped.as_bytes();
+    let b = reference(bytes);
+    assert_eq!(check_bytes(&b, &[source(bytes)]), Err(Gap::NotLiteral));
+    unknown(request(&header(&b).to_string(), bytes), "not_literal");
+
+    let file = document();
+    let bytes = file.as_bytes();
+    for (start, end) in [
+        (9, 13),
+        (13, 14),
+        (14, 15),
+        (15, 16),
+        (16, 17),
+        (17, 19),
+        (8, 20),
+        (20, 29),
+    ] {
+        let b = Binding {
+            start,
+            end,
+            span_sha256: hash(&DECODED.as_bytes()[start..end]),
+            ..reference(bytes)
+        };
+        assert_eq!(
+            check_bytes(&b, &[source(bytes)]),
+            Err(Gap::NotLiteral),
+            "{start}..{end}"
+        );
+    }
+}
+
+#[test]
+fn each_selector_and_digest_is_required_independently() {
+    let file = document();
+    let bytes = file.as_bytes();
+    let original = header(&reference(bytes));
+    for (key, value) in [
+        ("origin", json!("press:gold")),
+        ("revision", json!(8)),
+        ("session", json!("2dd1a9f9-129b-44d2-b4b9-8c14b5b5fc23")),
+        ("message", json!("bud-1")),
+        ("role", json!("user")),
+        ("line", json!(2)),
+        ("file_sha256", json!(hash(file.trim_end().as_bytes()))),
+        ("content_sha256", json!(hash("iris-雪".as_bytes()))),
+        ("span_sha256", json!(hash(DECODED.as_bytes()))),
+    ] {
+        let mut h = original.clone();
+        h["binding"][key] = value;
+        let b: Binding = serde_json::from_str(&h["binding"].to_string()).unwrap();
+        assert_eq!(b.validate(), Ok(()));
+        assert_eq!(
+            check_bytes(&b, &[source(bytes)]),
+            Err(Gap::Mismatch),
+            "{key}"
+        );
+        unknown(request(&h.to_string(), bytes), "mismatch");
+    }
+    // Even with the correct digest, part of a UTF-8 scalar is not a span.
+    for (start, end) in [(20, 26), (26, 28)] {
+        let b = Binding {
+            start,
+            end,
+            span_sha256: hash(&DECODED.as_bytes()[start..end]),
+            ..reference(bytes)
+        };
+        assert!(check_bytes(&b, &[source(bytes)]).is_err());
+    }
+    let b = Binding {
+        end: usize::MAX,
+        ..reference(bytes)
+    };
+    assert!(check_bytes(&b, &[source(bytes)]).is_err());
+}
+
+fn invalid(change: impl FnOnce(&mut Binding)) {
+    let file = document();
+    let mut b = reference(file.as_bytes());
+    change(&mut b);
+    assert_eq!(b.validate(), Err(Gap::InvalidBinding));
+    assert_eq!(
+        check_bytes(&b, &[source(file.as_bytes())]),
+        Err(Gap::InvalidBinding)
+    );
+}
+
+#[test]
+fn binding_validation_is_available_before_reading_any_source() {
+    let original = reference(document().as_bytes());
+    let mut b = original.clone();
+    b.origin = "a".repeat(128);
+    b.message = "4".into();
+    b.line = 2;
+    b.revision = 1;
+    assert_eq!(b.validate(), Ok(()));
+    assert_eq!(original.origin, ORIGIN);
+    let too_long = "z".repeat(129);
+    for bad in ["", "a b", "j/k", "å", too_long.as_str()] {
+        invalid(|b| b.origin = bad.into());
+        invalid(|b| b.message = bad.into());
+    }
+    for bad in [
+        SESSION.replace('-', ""),
+        SESSION.replace('-', "_"),
+        SESSION.replace('a', "g"),
+    ] {
+        invalid(|b| b.session = bad);
+    }
+    invalid(|b| b.role = "system".into());
+    invalid(|b| b.revision = 0);
+    invalid(|b| b.line = 1);
+    invalid(|b| b.start = b.end);
+    invalid(|b| b.start = b.end + 1);
+    for bad in [
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        "g".repeat(64),
+    ] {
+        invalid(|b| b.file_sha256 = bad.clone());
+        invalid(|b| b.content_sha256 = bad.clone());
+        invalid(|b| b.span_sha256 = bad);
+    }
+}
+
+fn without_eof(h: &Value) -> Output {
+    let mut child = spawn(&[VERIFY]);
+    let mut writer = child.stdin.take().unwrap();
+    writeln!(writer, "{h}").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("verification waited for a payload after a conclusive header");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(writer);
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn count_before_filtering_or_waiting_for_any_payload() {
+    let file = document();
+    let bytes = file.as_bytes();
+    let b = reference(bytes);
+    let other = Candidate {
+        origin: "secret-ink",
+        revision: 8,
+        bytes: b"bad",
+    };
+    for (candidates, gap, reason) in [
+        (vec![], Gap::Missing, "missing"),
+        (
+            vec![source(bytes), source(bytes)],
+            Gap::Ambiguous,
+            "ambiguous",
+        ),
+        (vec![other, source(bytes)], Gap::Ambiguous, "ambiguous"),
+    ] {
+        assert_eq!(check_bytes(&b, &candidates), Err(gap));
+        let mut h = header(&b);
+        h["candidates"] = Value::Array(
+            candidates
+                .iter()
+                .map(|c| json!({"origin":c.origin, "revision":c.revision}))
+                .collect(),
+        );
+        unknown(without_eof(&h), reason);
+    }
+}
+
+#[test]
+fn gaps_have_fixed_public_spellings() {
+    for (gap, name) in [
+        (Gap::Missing, "missing"),
+        (Gap::Ambiguous, "ambiguous"),
+        (Gap::InvalidBinding, "invalid_binding"),
+        (Gap::Limit, "limit"),
+        (Gap::Malformed, "malformed"),
+        (Gap::Mismatch, "mismatch"),
+        (Gap::NotLiteral, "not_literal"),
+    ] {
+        assert_eq!(json!(gap), name);
+    }
+}
+
+fn positional(object: &Value, keys: &[&str]) -> Value {
+    Value::Array(keys.iter().map(|&key| object[key].clone()).collect())
+}
+
+#[test]
+fn binding_deserialization_requires_exactly_the_named_fields() {
+    let b = header(&reference(document().as_bytes()))["binding"].clone();
+    let reject = |raw: &str| assert!(serde_json::from_str::<Binding>(raw).is_err(), "{raw}");
+    for key in b.as_object().unwrap().keys() {
+        let mut changed = b.clone();
+        changed.as_object_mut().unwrap().remove(key);
+        reject(&changed.to_string());
+        changed[key] = Value::Null;
+        reject(&changed.to_string());
+        reject(
+            &b.to_string()
+                .replacen('{', &format!(r#"{{"{key}":{},"#, b[key]), 1),
+        );
+    }
+    reject(&b.to_string().replacen('{', r#"{"secret-ink":true,"#, 1));
+    let keys = [
+        "origin",
+        "revision",
+        "session",
+        "message",
+        "role",
+        "line",
+        "start",
+        "end",
+        "file_sha256",
+        "content_sha256",
+        "span_sha256",
+    ];
+    reject(&positional(&b, &keys).to_string());
+    reject(&b.to_string().replace(r#""line":3"#, r#""line":"3""#));
+}
+
+#[test]
+fn malformed_headers_fail_before_verification() {
+    let file = document();
+    let bytes = file.as_bytes();
+    let h = header(&reference(bytes));
+    let raw = h.to_string();
+    let reject = |value: &str| check_output(&request(value, bytes), 2);
+    for bad in [
+        raw.replace(r#""schema":1"#, r#""schema":2"#),
+        raw.replace(r#""schema":1"#, r#""schema":1,"schema":1"#),
+        raw.replace(r#""line":3"#, r#""line":3,"l\u0069ne":3"#),
+        raw.replace(r#""candidates":[{"#, r#""candidates":[{"revision":7,"#),
+        format!("{raw} {{}}"),
+        format!("{raw}\r"),
+        json!([1, h["binding"], h["candidates"]]).to_string(),
+    ] {
+        reject(&bad);
+    }
+    for (path, key) in [
+        ("", "schema"),
+        ("/binding", "line"),
+        ("/candidates/0", "revision"),
+    ] {
+        let mut changed = h.clone();
+        changed
+            .pointer_mut(path)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        reject(&changed.to_string());
+        for bad in [Value::Null, json!("secret-ink"), json!(true)] {
+            changed.pointer_mut(path).unwrap()[key] = bad;
+            reject(&changed.to_string());
+        }
+        let mut extra = h.clone();
+        extra.pointer_mut(path).unwrap()["secret-ink"] = json!(1);
+        reject(&extra.to_string());
+    }
+    for bad in [
+        json!([[ORIGIN, 7]]),
+        json!([null]),
+        json!({"origin":ORIGIN,"revision":7}),
+        json!([{"origin":ORIGIN,"revision":0}]),
+        json!([{"origin":ORIGIN,"revision":7.0}]),
+    ] {
+        let mut changed = h.clone();
+        changed["candidates"] = bad;
+        reject(&changed.to_string());
+    }
+    check_output(&run(&[VERIFY], raw.as_bytes()), 2);
+    check_output(&run(&[VERIFY], b"{\"secret-ink\":\"\xff\"}\n"), 2);
+    for args in [[VERIFY, "/secret-ink"], [VERIFY, "--secret-ink"]] {
+        check_output(&run(&args, b""), 2);
+    }
+}
+
+#[track_caller]
+fn malformed(file: &[u8]) {
+    // Keep the raw digest correct, even for a damaged tail.
+    assert_eq!(
+        check_bytes(&reference(file), &[source(file)]),
+        Err(Gap::Malformed)
+    );
+}
+
+#[test]
+fn reject_positional_records_and_payloads_even_with_all_fields() {
+    let file = document();
+    for row in [META, QUESTION] {
+        let mut parsed: Value = serde_json::from_str(row).unwrap();
+        let array = positional(&parsed, &["timestamp", "type", "payload"]);
+        malformed(file.replace(row, &array.to_string()).as_bytes());
+        let fields: &[&str] = if row == META {
+            &["id", "session_id", "cwd"]
+        } else {
+            &["type", "id", "role", "content"]
+        };
+        parsed["payload"] = positional(&parsed["payload"], fields);
+        malformed(file.replace(row, &parsed.to_string()).as_bytes());
+    }
+}
+
+#[test]
+fn reject_invalid_framing_metadata_and_calendar_values() {
+    let file = document();
+    malformed(file.trim_end().as_bytes());
+    malformed(file.replace('\n', "\r\n").as_bytes());
+    malformed(file.replacen('{', "{\r", 1).as_bytes());
+    malformed(format!("{file}\n").as_bytes());
+    for (before, after) in [
+        ("session_meta", "response_item"),
+        ("/studio", "studio"),
+        (r#""cwd":"#, r#""extra":0,"cwd":"#),
+        (r#""session_id":"#, r#""id":null,"session_id":"#),
+        ("2024-02-29", "1900-02-29"),
+        ("2024-02-29", "2024-04-31"),
+        ("2024-02-29", "2024-13-01"),
+        ("06:07:09Z", "24:07:09Z"),
+        ("06:07:09Z", "06:60:09Z"),
+        ("06:07:09Z", "06:07:60Z"),
+        ("06:07:09Z", "06:07:09+00:00"),
+        (".009Z", ".9Z"),
+        (".009Z", ".0090Z"),
+    ] {
+        let damaged = file.replacen(before, after, 1);
+        assert_ne!(file, damaged);
+        malformed(damaged.as_bytes());
+    }
+    let disagreement = file.replacen(SESSION, "aa7e58d1-46c0-4afe-901d-3e22d855644a", 1);
+    let bytes = disagreement.as_bytes();
+    assert!(check_bytes(&reference(bytes), &[source(bytes)]).is_err());
+}
+
+#[test]
+fn the_last_record_must_also_be_one_well_formed_message() {
+    let file = document();
+    let tail = QUESTION.replace("bud-1", "leaf-3");
+    let too_long = "x".repeat(129);
+    for (before, after) in [
+        ("leaf-3", "bud-1"),
+        ("leaf-3", "bad id"),
+        ("leaf-3", ""),
+        ("leaf-3", too_long.as_str()),
+        ("response_item", "session_meta"),
+        ("message", "note"),
+        ("user", "assistant"),
+        ("input_text", "output_text"),
+        ("iris-雪?", ""),
+        ("iris-雪?", r"\uD83C"),
+        (r#""timestamp":"#, r#""extra":1,"timestamp":"#),
+        (r#""payload":"#, r#""type":"response_item","payload":"#),
+        (r#""role":"#, r#""role":"user","role":"#),
+        (r#""content":"#, r#""extra":1,"content":"#),
+        (r#""text":"#, r#""extra":1,"text":"#),
+        (r#""text":"#, r#""te\u0078t":"secret-ink","text":"#),
+        (r#""text":"iris-雪?""#, r#""text":null"#),
+        (r#""text":"iris-雪?""#, r#""other":"iris-雪?""#),
+        (
+            r#"{"type":"input_text","text":"iris-雪?"}"#,
+            r#"["input_text","iris-雪?"]"#,
+        ),
+        (
+            r#""content":["#,
+            r#""content":[{"type":"input_text","text":"more"},"#,
+        ),
+    ] {
+        let damaged = tail.replace(before, after);
+        assert_ne!(tail, damaged);
+        malformed(format!("{file}{damaged}\n").as_bytes());
+    }
+    for suffix in [
+        b"{\"secret-ink\":\n".as_slice(),
+        b"\xff\n",
+        b"null\n",
+        b"[]\n",
+    ] {
+        let bytes = [file.as_bytes(), suffix].concat();
+        malformed(&bytes);
+        unknown(
+            request(&header(&reference(&bytes)).to_string(), &bytes),
+            "malformed",
+        );
+    }
+}
+
+fn sized_row(index: usize, size: usize) -> String {
+    let row = format!("{}\n", QUESTION.replace("bud-1", &format!("reed-{index}")));
+    let overhead = row.len() - "iris-雪?".len();
+    row.replace("iris-雪?", &"r".repeat(size - overhead))
+}
+
+fn limited(file: &str) {
+    let bytes = file.as_bytes();
+    let b = reference(bytes);
+    assert_eq!(check_bytes(&b, &[source(bytes)]), Err(Gap::Limit));
+    unknown(request(&header(&b).to_string(), bytes), "limit");
+}
+
+#[test]
+fn header_excludes_its_lf_but_records_include_theirs() {
+    let file = document();
+    let bytes = file.as_bytes();
+    let h = header(&reference(bytes)).to_string();
+    let padded = format!("{h:<16384}");
+    assert_eq!(padded.len(), 16384);
+    response(
+        request(&padded, bytes),
+        0,
+        json!({
+            "schema":1, "status":"bytes_match", "line":3, "decoded":[20,28], "raw":[566,574]
+        }),
+    );
+    check_output(&request(&format!("{padded} "), bytes), 2);
+
+    let exact = format!("{file}{}", sized_row(1, 65536));
+    matched(&reference(exact.as_bytes()), exact.as_bytes(), [566, 574]);
+    limited(&format!("{file}{}", sized_row(1, 65537)));
+}
+
+#[test]
+fn metadata_counts_toward_the_record_limit() {
+    let mut file = document();
+    for index in 4..=2048 {
+        file.push_str(&sized_row(index, 200));
+    }
+    assert_eq!(file.lines().count(), 2048);
+    matched(&reference(file.as_bytes()), file.as_bytes(), [566, 574]);
+    file.push_str(&sized_row(2049, 200));
+    limited(&file);
+}
+
+#[test]
+fn the_payload_has_its_own_inclusive_byte_limit() {
+    assert_eq!(MAX_FILE_BYTES, 1_048_576);
+    let mut file = document();
+    for index in 0..15 {
+        file.push_str(&sized_row(index, 65536));
+    }
+    let remaining = MAX_FILE_BYTES - file.len();
+    let exact = format!("{file}{}", sized_row(15, remaining));
+    assert_eq!(exact.len(), MAX_FILE_BYTES);
+    matched(&reference(exact.as_bytes()), exact.as_bytes(), [566, 574]);
+    limited(&format!("{file}{}", sized_row(15, remaining + 1)));
+}
+
+#[test]
+fn a_failed_write_has_a_distinct_exit_code() {
+    let (reader, writer) = io::pipe().unwrap();
+    drop(reader);
+    let mut child = Command::new(BIN)
+        .arg(VERIFY)
+        .stdin(Stdio::piped())
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let file = document();
+    let h = header(&reference(file.as_bytes()));
+    write!(child.stdin.take().unwrap(), "{h}\n{file}").unwrap();
+    check_output(&child.wait_with_output().unwrap(), 3);
+}
+
+#[test]
+fn verification_is_opt_in() {
+    for flag in ["-h", "--help", "-V", "--version"] {
+        let output = run(&[flag], b"");
+        check_output(&output, 0);
+        let text = String::from_utf8(output.stdout).unwrap();
+        if matches!(flag, "-h" | "--help") {
+            assert!(text.contains("search") && text.contains("trace"));
+        } else {
+            assert!(text.contains(env!("CARGO_PKG_VERSION")));
+        }
+    }
+    for (command, status) in [("search", "candidates"), ("trace", "unknown")] {
+        let args = [
+            command,
+            "--project",
+            "loom",
+            "--scope",
+            "blue",
+            "--id",
+            "spindle",
+        ];
+        let output = run(&args, b"{\"type\":\"withdraw\",\"id\":\"spindle\"}\n");
+        check_output(&output, 0);
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(body["status"], status);
+        assert_eq!(body["evidence"], json!([]));
+        response(
+            run(&args, document().as_bytes()),
+            2,
+            json!({"schema":1, "error":"invalid_input"}),
+        );
+    }
+}

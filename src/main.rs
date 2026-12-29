@@ -5,6 +5,8 @@ use oxi_agent_sessions::{
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
+const VERIFY_CODEX: &str = "verify-codex";
+
 #[derive(Parser)]
 #[command(
     version,
@@ -21,6 +23,9 @@ enum Command {
     Search(Options),
     /// Follow the best match to its question, replies and contrary evidence.
     Trace(Options),
+    /// Compare fictional Codex bytes on stdin with a supplied reference.
+    #[command(name = VERIFY_CODEX)]
+    VerifyCodex,
 }
 
 #[derive(clap::Args)]
@@ -50,13 +55,9 @@ struct Options {
     generation: Option<String>,
 }
 
-impl Command {
-    fn request(self) -> Result<Request, Error> {
-        let (mode, options) = match self {
-            Self::Search(options) => (Mode::Search, options),
-            Self::Trace(options) => (Mode::Trace, options),
-        };
-        let anchor = match (options.id, options.query) {
+impl Options {
+    fn request(self, mode: Mode) -> Result<Request, Error> {
+        let anchor = match (self.id, self.query) {
             (Some(id), None) => Anchor::Id(id),
             (None, Some(words)) => Anchor::Text(words),
             _ => return Err(Error::InvalidQuery),
@@ -64,13 +65,13 @@ impl Command {
         Ok(Request {
             mode,
             anchor,
-            project: options.project,
-            scope: options.scope,
-            valid_at: options.valid_at,
-            known_at: options.known_at,
-            max_reads: options.max_reads,
-            max_bytes: options.max_bytes,
-            expected_generation: options.generation,
+            project: self.project,
+            scope: self.scope,
+            valid_at: self.valid_at,
+            known_at: self.known_at,
+            max_reads: self.max_reads,
+            max_bytes: self.max_bytes,
+            expected_generation: self.generation,
         })
     }
 }
@@ -98,17 +99,168 @@ fn read_records(input: impl Read) -> Result<Vec<Record>, Error> {
     Ok(records)
 }
 
-fn execute(command: Command) -> Result<Response, Error> {
-    let request = command.request()?;
+fn execute(mode: Mode, options: Options) -> Result<Response, Error> {
+    let request = options.request(mode)?;
     let records = read_records(io::stdin().lock())?;
     let mut snapshot = Snapshot::default();
     snapshot.apply(&records)?;
     snapshot.query(&request)
 }
 
+mod verify {
+    use oxi_agent_sessions::codex::{
+        Binding, Candidate, Gap, MAX_FILE_BYTES, Offsets, check_bytes,
+    };
+    use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+    use serde::{Deserialize, Deserializer, Serialize};
+    use serde_json::{Value, json};
+    use std::fmt;
+    use std::io::{self, BufRead, Read, Write};
+    use std::marker::PhantomData;
+    use std::num::NonZeroU64;
+    use std::process::ExitCode;
+
+    const MAX_HEADER_BYTES: usize = 16_384;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Header {
+        schema: u8,
+        binding: Binding,
+        candidates: Vec<Object<Source>>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Source {
+        origin: String,
+        revision: NonZeroU64,
+    }
+
+    impl Source {
+        fn valid_origin(&self) -> bool {
+            (1..=128).contains(&self.origin.len())
+                && self
+                    .origin
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+        }
+    }
+
+    // Require named fields and let Serde see each key, including duplicates.
+    struct Object<T>(T);
+    struct Fields<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+        type Value = Object<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+        }
+    }
+
+    impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+        fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+            input.deserialize_map(Fields::<T>(PhantomData))
+        }
+    }
+
+    enum Failure {
+        InvalidHeader,
+        Io,
+        Unknown(Gap),
+    }
+
+    fn read_header(input: &mut impl BufRead) -> Result<Header, Failure> {
+        let mut bytes = Vec::new();
+        input
+            .take(MAX_HEADER_BYTES as u64 + 1)
+            .read_until(b'\n', &mut bytes)
+            .map_err(|_| Failure::Io)?;
+        if bytes.pop() != Some(b'\n') || bytes.contains(&b'\r') {
+            return Err(Failure::InvalidHeader);
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| Failure::InvalidHeader)?;
+        let Object(header) =
+            serde_json::from_str::<Object<Header>>(text).map_err(|_| Failure::InvalidHeader)?;
+        if header.schema != 1
+            || header.binding.validate().is_err()
+            || !header
+                .candidates
+                .iter()
+                .all(|Object(source)| source.valid_origin())
+        {
+            return Err(Failure::InvalidHeader);
+        }
+        Ok(header)
+    }
+
+    fn check(mut input: impl BufRead) -> Result<Offsets, Failure> {
+        let header = read_header(&mut input)?;
+        let mut bytes = Vec::new();
+        // Only a unique candidate has a payload. Leave the stream alone otherwise.
+        if header.candidates.len() == 1 {
+            input
+                .take(MAX_FILE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| Failure::Io)?;
+        }
+        let candidates: Vec<_> = header
+            .candidates
+            .iter()
+            .map(|Object(source)| Candidate {
+                origin: &source.origin,
+                revision: source.revision.get(),
+                bytes: &bytes,
+            })
+            .collect();
+        check_bytes(&header.binding, &candidates).map_err(Failure::Unknown)
+    }
+
+    fn unknown(reason: impl Serialize) -> Value {
+        json!({"schema": 1, "status": "unknown", "reason": reason})
+    }
+
+    pub(super) fn run() -> ExitCode {
+        let result = check(io::stdin().lock());
+        let (code, response) = match result {
+            Ok(offsets) => (
+                0,
+                json!({
+                    "schema": 1,
+                    "status": "bytes_match",
+                    "line": offsets.line,
+                    "decoded": offsets.decoded,
+                    "raw": offsets.raw,
+                }),
+            ),
+            Err(Failure::Unknown(gap)) => (1, unknown(gap)),
+            Err(Failure::InvalidHeader) => (2, unknown("invalid_header")),
+            Err(Failure::Io) => (3, unknown("io")),
+        };
+        let mut out = io::stdout().lock();
+        if writeln!(out, "{response}").is_err() || out.flush().is_err() {
+            return ExitCode::from(3);
+        }
+        ExitCode::from(code)
+    }
+}
+
 fn main() -> ExitCode {
+    // Even a trailing option terminator or help flag is an extra argument here.
+    let mut args = std::env::args_os();
+    let verifying = args.nth(1).is_some_and(|arg| arg == VERIFY_CODEX);
     let result = match Cli::try_parse() {
-        Ok(cli) => execute(cli.command),
+        _ if verifying && args.next().is_some() => Err(Error::InvalidQuery),
+        Ok(cli) => match cli.command {
+            Command::Search(options) => execute(Mode::Search, options),
+            Command::Trace(options) => execute(Mode::Trace, options),
+            Command::VerifyCodex => return verify::run(),
+        },
         Err(error)
             if matches!(
                 error.kind(),
@@ -136,7 +288,11 @@ fn main() -> ExitCode {
         ),
     };
     if written.is_err() || writeln!(out).is_err() || out.flush().is_err() {
-        return ExitCode::FAILURE;
+        return if verifying {
+            ExitCode::from(3)
+        } else {
+            ExitCode::FAILURE
+        };
     }
     code
 }
