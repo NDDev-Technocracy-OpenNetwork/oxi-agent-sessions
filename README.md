@@ -30,11 +30,32 @@ The first command recovers the original answer at an earlier observation tick. I
 - Supply a previous `generation` with `--generation` to reject a changed snapshot. A changed question, scope or time still needs a new query.
 - Success returns one schema 1 JSON object. Invalid requests or input return a JSON error and exit 2. The CLI does not echo the offending input in errors.
 
+## Check a fictional Codex citation
+
+Use `verify-codex` when you already have an independent reference to a passage. It checks the bytes of one file supplied on stdin. It never looks for sessions. For a library call, pass the expected binding and the complete set of candidates to `codex::check_bytes`.
+
+The first line is a JSON header with the expected binding and the observed origin and revision for each candidate. Use an independent, trusted source for the binding. With exactly one candidate, append the unmodified JSONL file, including its final LF. File offsets start at zero just after the header LF.
+
+Try this invented example. The expected span is the word `sundial` on line 2.
+
+```sh
+printf '%s\n' \
+  '{"schema":1,"binding":{"origin":"north","session":"d2b4147e-4aef-4359-8fff-21dd3e95ded2","message":"exhibit-7","role":"user","revision":3,"line":2,"start":9,"end":16,"file_sha256":"212fb71573d8bc218f2ac7db535d2ca52559ace46da3d7b6303a5e81825487b7","content_sha256":"fbcd9d8f60d879c07962535c9e8a0375c7c7bb702f135aa2bd937cfce30f60c4","span_sha256":"4ea402528e0fa6dc7a2f30894e300cab3204e90573b34d0488e90bb2416662ac"},"candidates":[{"origin":"north","revision":3}]}' \
+  '{"timestamp":"2025-04-01T09:30:00Z","type":"session_meta","payload":{"id":"d2b4147e-4aef-4359-8fff-21dd3e95ded2","session_id":"d2b4147e-4aef-4359-8fff-21dd3e95ded2","cwd":"/gallery"}}' \
+  '{"timestamp":"2025-04-01T09:30:01Z","type":"response_item","payload":{"type":"message","id":"exhibit-7","role":"user","content":[{"type":"input_text","text":"Move the sundial."}]}}' | "$tool" verify-codex
+```
+
+The result reports `bytes_match`, line 2, decoded range `[9, 16)` and raw range `[351, 358)`. Both ranges count UTF-8 bytes and exclude the end. The three lowercase SHA-256 values cover the complete file, the decoded message text and the selected literal bytes. JSON escapes before the selection can shift the raw offset. A selection that crosses an escape cannot match literally.
+
+This command accepts a narrow subset of the [Codex rollout format](https://github.com/vshulcz/deja-vu/blob/d4204000fd1ab2d0bbdf11fe07c547c7a32c7ed0/docs/registry/codex.md). Use the exact named fields shown above, matching session UUIDs, unique message IDs, UTC timestamps with seconds or milliseconds, and one text block per message (`user` with `input_text` or `assistant` with `output_text`). Limits are 16 KiB for the header excluding LF, 1 MiB for the file, 64 KiB per line including LF and 2048 records including session metadata.
+
+Exit 0 means a byte match. Exit 1 means unknown, including missing or ambiguous candidates. Exit 2 indicates a bad invocation or header. Exit 3 indicates an I/O failure. A match proves only consistency with the supplied binding. The caller must independently establish provenance, check access and revalidate freshness and withdrawal before sharing a result. No identity, permission or decision follows from matching bytes.
+
 ## Trust and limits
 
 Use invented data only. Anyone who can write a fixture can supply a witness. The library evaluates explicit fictional bindings, never authenticates a human and never decides real policy. The caller is responsible for isolating the input, supplying the full current withdrawal history and discarding obsolete responses. Logical suppression in one in-memory snapshot cannot erase a source, a previous export or a backup. Do not use this tool to filter an untrusted or confidential archive.
 
-For the library, apply records to a mutable `Snapshot` and issue a `Request` against that snapshot. The [contract](CONTRACT.md) specifies identity, effective and observed time, scope, budgets and result semantics. Each CLI invocation reads one complete input of at most 8 MiB, 4096 records, 64 KiB per line and 8192 bytes per event text. The in-memory reference implementation scans visible records. It makes no large-corpus performance claim.
+For the library, apply records to a mutable `Snapshot` and issue a `Request` against that snapshot. The [contract](CONTRACT.md) specifies identity, effective and observed time, scope, budgets and result semantics. Each search or trace invocation reads one complete input of at most 8 MiB, 4096 records, 64 KiB per line and 8192 bytes per event text. The in-memory reference implementation scans visible records. It makes no large-corpus performance claim.
 
 ## Reproduce the comparison
 
