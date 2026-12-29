@@ -16,13 +16,19 @@ fn originals<'a>(view: &'a View<'_>) -> impl Iterator<Item = &'a Event> {
         .filter(|event| event.mirror_of.is_none())
 }
 
-fn candidates<'a>(view: &'a View, anchor: &Anchor) -> Vec<&'a str> {
-    let text = match anchor {
+fn candidates<'a>(view: &'a View, request: &Request) -> Vec<&'a str> {
+    let query = match &request.anchor {
         Anchor::Id(id) => return origin(view, id).into_iter().collect(),
-        Anchor::Text(text) => text.to_lowercase(),
+        Anchor::Text(text) => text,
     };
+    let word = query.trim();
+    let allow_fallback = request.mode == Mode::Search
+        && !word.is_empty()
+        && word.bytes().all(|b| b.is_ascii_alphabetic());
+    let text = query.to_lowercase();
     let terms: BTreeSet<_> = text.split_whitespace().collect();
     let mut ranked = Vec::new();
+    let mut fallback = Vec::new();
     for event in originals(view) {
         let content = event.text.to_lowercase();
         let score = content
@@ -32,7 +38,21 @@ fn candidates<'a>(view: &'a View, anchor: &Anchor) -> Vec<&'a str> {
             .len();
         if score > 0 {
             ranked.push((Reverse(score), event.id.as_str()));
+        } else if allow_fallback
+            && ranked.is_empty()
+            && fallback.len() < 2
+            && event.text.split_whitespace().any(|token| {
+                token
+                    .strip_suffix(['.', ',', '!', '?'])
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(word))
+            })
+        {
+            // Keep at most two original IDs. A second makes the fallback ambiguous.
+            fallback.push(event.id.as_str());
         }
+    }
+    if ranked.is_empty() && fallback.len() == 1 {
+        return fallback;
     }
     ranked.sort_unstable();
     ranked.into_iter().map(|(_, id)| id).collect()
@@ -74,7 +94,7 @@ pub(super) fn evaluate(view: &View, request: &Request, generation: &str) -> Resp
             scanned: view.rows.len(),
         },
     };
-    let mut hits = candidates(view, &request.anchor);
+    let mut hits = candidates(view, request);
     if hits.is_empty() {
         response.gap = Some("no_match".into());
         return response;
@@ -278,6 +298,110 @@ mod tests {
             .iter()
             .map(|row| row.event.id.as_str())
             .collect()
+    }
+
+    fn search_text(text: &str) -> Request {
+        Request {
+            mode: Mode::Search,
+            anchor: Anchor::Text(text.into()),
+            ..trace("q")
+        }
+    }
+
+    #[test]
+    fn a_single_mark_can_recover_one_original_without_changing_its_bytes() {
+        for mark in ['.', ',', '!', '?'] {
+            let text = format!("Blend Ochre{mark} then ochre{mark}");
+            let mut copy = row("copy", Kind::Note, &text);
+            copy.event.mirror_of = Some("paint".into());
+            let data = view([copy, row("paint", Kind::Note, &text)]);
+            let result = evaluate(&data, &search_text("  OCHRE  "), "g");
+            assert_eq!(ids(&result), ["paint"]);
+            assert_eq!(result.status, Status::Candidates);
+            assert_eq!(result.current, None);
+            assert_eq!(result.work.scanned, 2);
+            assert_eq!(result.work.reads, 2);
+            let citation = &result.evidence[0];
+            assert_eq!(citation.event.text, text);
+            assert_eq!((citation.start, citation.end), (0, text.len()));
+            assert_eq!(citation.sha256, digest(text.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn literal_ranks_win_and_two_punctuated_originals_cannot_break_a_tie() {
+        let request = search_text("stencil");
+        let a = row("a", Kind::Note, "stencil!");
+        let b = row("b", Kind::Note, "stencil.");
+        let data = view([a.clone(), b.clone()]);
+        let result = evaluate(&data, &request, "g");
+        assert_eq!(result.gap.as_deref(), Some("no_match"));
+        assert!(result.evidence.is_empty());
+        let data = view([
+            a,
+            b,
+            row("z", Kind::Note, "STENCIL"),
+            row("y", Kind::Note, "stencil stencil"),
+        ]);
+        assert_eq!(ids(&evaluate(&data, &request, "g")), ["y", "z"]);
+        assert_eq!(ids(&evaluate(&data, &search_text("stencil!"), "g")), ["a"]);
+    }
+
+    #[test]
+    fn fallback_never_splits_compound_tokens_or_changes_the_query() {
+        let data = view([row(
+            "a",
+            Kind::Note,
+            "sunrise. mid-rise. sun/rise. v1.4, dye_3! rise!! rise… Kelp? blue?",
+        )]);
+        for query in [
+            "rise",
+            "mid-rise",
+            "1",
+            "v1.4",
+            "dye_3",
+            "kelp",
+            "blue!",
+            "blue blue",
+            "blue sky",
+        ] {
+            let result = evaluate(&data, &search_text(query), "g");
+            assert_eq!(result.gap.as_deref(), Some("no_match"), "{query}");
+        }
+    }
+
+    #[test]
+    fn fallback_obeys_both_budgets_and_cannot_seed_a_trace() {
+        let data = view([
+            row("q", Kind::Question, "Use charcoal?"),
+            row("r", Kind::Reply, "Yes"),
+        ]);
+        let mut request = search_text("charcoal");
+        request.max_reads = 1;
+        let read = evaluate(&data, &request, "g");
+        assert_eq!(read.gap.as_deref(), Some("read_limit"));
+        assert_eq!(read.work.reads, 1);
+        assert!(read.evidence.is_empty());
+        request.max_reads = 6;
+        request.max_bytes = 2;
+        let bytes = evaluate(&data, &request, "g");
+        assert_eq!(bytes.gap.as_deref(), Some("byte_limit"));
+        assert_eq!((bytes.work.reads, bytes.work.evidence_bytes), (2, 2));
+        assert!(bytes.evidence.is_empty());
+        let traced = evaluate(
+            &data,
+            &Request {
+                mode: Mode::Trace,
+                ..search_text("charcoal")
+            },
+            "g",
+        );
+        assert_eq!(traced.gap.as_deref(), Some("no_match"));
+        assert_eq!(traced.status, Status::Unknown);
+        assert_eq!(
+            evaluate(&data, &trace("q"), "g").current.as_deref(),
+            Some("r")
+        );
     }
 
     #[test]
