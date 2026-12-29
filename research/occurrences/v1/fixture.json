@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "modes": ["search", "trace"],
+  "project": "glaze",
+  "max_reads": 6,
+  "max_bytes": 8192,
+  "tasks": [
+    {"file":"fixtures/dawn.jsonl",  "scope":"kiln",  "valid_at":9, "known_at":9, "anchor":{"text":"indigo rim finish"}},
+    {"file":"fixtures/sand.jsonl",  "scope":"kiln",  "valid_at":9, "known_at":9, "anchor":{"text":"indigo rim finish"}},
+    {"file":"fixtures/water.jsonl", "scope":"kiln",  "valid_at":9, "known_at":9, "anchor":{"text":"indigo rim finish"}},
+    {"file":"fixtures/clay.jsonl",  "scope":"kiln",  "valid_at":9, "known_at":4, "anchor":{"id":"a"}},
+    {"file":"fixtures/ash.jsonl",   "scope":"kiln",  "valid_at":9, "known_at":9, "anchor":{"id":"a"}},
+    {"file":"fixtures/salt.jsonl",  "scope":"kiln",  "valid_at":2, "known_at":9, "anchor":{"id":"a"}},
+    {"file":"fixtures/tide.jsonl",  "scope":"kiln",  "valid_at":9, "known_at":9, "anchor":{"text":"indigo rim finish"}},
+    {"file":"fixtures/wind.jsonl",  "scope":"kiln",  "valid_at":9, "known_at":4, "anchor":{"id":"a"}},
+    {"file":"fixtures/ice.jsonl",   "scope":"store", "valid_at":9, "known_at":9, "anchor":{"id":"q"}},
+    {"file":"fixtures/fire.jsonl",  "scope":"kiln",  "valid_at":9, "known_at":9, "anchor":{"id":"j"}},
+    {"file":"fixtures/pearl.jsonl", "scope":"kiln",  "valid_at":9, "known_at":9, "anchor":{"id":"p"}},
+    {"file":"fixtures/stone.jsonl", "scope":"kiln",  "valid_at":9, "known_at":9, "anchor":{"text":"indigo rim finish"}}
+  ]
+}
