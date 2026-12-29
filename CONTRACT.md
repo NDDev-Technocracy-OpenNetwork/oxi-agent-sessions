@@ -19,3 +19,62 @@ One lookup costs one read. Each materialized event citation costs another. Repor
 If the ranking is empty, search alone can recover one candidate for a single word of ASCII letters. Ignore surrounding whitespace in the query. Match a whole whitespace-delimited token containing the word followed by exactly one of `.`, `,`, `!` or `?`, ignoring ASCII case. Exactly one visible original must match. Repetitions in that original count once. Multiple originals leave the result at `no_match`. The usual citation and budget rules apply. This fallback cannot start a trace.
 
 A supported reply needs a directly witnessed owner, a unique explicit question and no unresolved conflicting direct answers. Only a directly witnessed reply to the same question can correct an answer or supersede it within scope. A correction repairs the interpretation at the supplied effective time. Supersession changes the choice from its effective tick. Never infer an edge from ordering. A quote, tool, suggestion, commit, review, merge or display role cannot grant permission. Unsupported replies remain evidence. Multiple unretired direct replies or a cycle give conflict. Missing prerequisites, no direct reply or a budget stop give unknown with a gap. Only supported has a current ID. Completeness describes available evidence, separate from decision authority.
+
+## Fictional Codex import
+
+Supply one uncompressed UTF-8 JSONL stream on stdin. Every line is a complete
+named object ending in LF, including the last. No CR, blank lines, duplicate
+keys or unlisted fields. Limits are 1 MiB per file, 65536 bytes per line
+including LF, and 2048 lines including the header. All timestamps use a valid
+UTC calendar date and time in `YYYY-MM-DDTHH:MM:SS.sssZ` form.
+
+Each record contains `timestamp`, `ordinal`, `type` and `payload`. Ordinals
+start at zero and increase by one. The header type is `session_meta`.
+Its payload contains equal lowercase UUID strings `id` and `session_id`,
+a creation `timestamp`, an absolute `cwd` starting with a slash, nonblank
+strings `originator`, `cli_version` and `model_provider`, `source` set to
+`cli`, `history_mode` set to `paginated` and `base_instructions` equal to
+`{"text":""}`. The directory is never opened.
+
+Follow with 1 to 2047 records of type `response_item`. Each payload has
+`type` set to `message`, a `role`, a `content` array and an optional `id`.
+If present, the ID must be unique within the file and contain 1 to 94
+identifier characters. Explicit null is invalid. The array contains exactly
+one object with `type` and `text`. A user message takes `input_text` and
+an assistant message takes `output_text`. Preserve nonblank decoded text
+up to 8192 UTF-8 bytes without trimming. Physical order takes precedence
+over timestamp order.
+
+All five options are required. Origin is a caller label of 1 to 12 ASCII
+letters, digits or hyphens. Revision is a positive 32-bit unsigned integer.
+Project and scope are identifiers without a wildcard. Tick is a 64-bit
+unsigned integer used for both effective and seen time.
+
+On success, stdout contains one event per message in input order. Each
+event is a note with the supplied project, scope, revision and clock, the
+original display role, no links and no witness. The following keys use
+unpadded decimal integers and one-based line numbers counting the header.
+
+| Field | Value |
+| --- | --- |
+| source | `codex:<origin>:<thread-uuid>` |
+| native | `m:<message-id>` when provided, otherwise the local locator `l:<revision>:<line>` |
+| id | `c:<origin>:<revision>:<file-sha256>:<line>` |
+
+The lowercase digest covers the entire file including LF. Any byte change
+changes all IDs in that file. Assign a new revision when the export changes.
+A line locator cannot identify a message across revisions. The caller must
+select the current export and supply any withdrawal history. A missing
+message alone establishes no deletion.
+
+The library call `codex::import_rollout` returns the records, file digest and
+one location per message. Each location includes the original timestamp,
+optional provider ID and half-open byte range of the entire JSON record
+excluding LF, measured from file byte zero. Search citations still use
+byte offsets in decoded message text.
+
+Validation finishes before output. The CLI exits 0 on success. Exit 2
+reports `invalid_options`, `invalid_input` or `limit` with empty stdout.
+Exit 3 reports `io`. Errors use a schema-1 JSON object on stderr. Discard
+partial output on write failure. Neither a digest nor a display role
+establishes authority, origin or permission.

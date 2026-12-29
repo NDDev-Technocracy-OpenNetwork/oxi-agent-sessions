@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand, error::ErrorKind};
+use oxi_agent_sessions::codex::ImportError;
 use oxi_agent_sessions::{
     Anchor, Error, MAX_INPUT, MAX_LINE, MAX_RECORDS, Mode, Record, Request, Response, Snapshot,
 };
@@ -6,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 const VERIFY_CODEX: &str = "verify-codex";
+const IMPORT_CODEX: &str = "import-codex";
 
 #[derive(Parser)]
 #[command(
@@ -26,6 +28,9 @@ enum Command {
     /// Compare fictional Codex bytes on stdin with a supplied reference.
     #[command(name = VERIFY_CODEX)]
     VerifyCodex,
+    /// Convert one fictional Codex rollout on stdin to JSON Lines of note events.
+    #[command(name = IMPORT_CODEX)]
+    ImportCodex(import::Options),
 }
 
 #[derive(clap::Args)]
@@ -105,6 +110,87 @@ fn execute(mode: Mode, options: Options) -> Result<Response, Error> {
     let mut snapshot = Snapshot::default();
     snapshot.apply(&records)?;
     snapshot.query(&request)
+}
+
+mod import {
+    use oxi_agent_sessions::Record;
+    use oxi_agent_sessions::codex::{ImportError, ImportOptions, MAX_FILE_BYTES, import_rollout};
+    use std::io::{self, Read, Write};
+    use std::process::ExitCode;
+
+    #[derive(clap::Args)]
+    pub(super) struct Options {
+        /// Origin label of 1 to 12 ASCII letters, digits or hyphens.
+        #[arg(long, allow_hyphen_values = true)]
+        origin: String,
+        /// Positive revision of the supplied file.
+        #[arg(long)]
+        revision: u32,
+        #[arg(long, allow_hyphen_values = true)]
+        project: String,
+        #[arg(long, allow_hyphen_values = true)]
+        scope: String,
+        /// Effective and observation tick for every event.
+        #[arg(long)]
+        tick: u64,
+    }
+
+    fn stage(records: &[Record]) -> Result<Vec<u8>, ImportError> {
+        // import_rollout already checks the replay and the compact JSONL limits.
+        // Finish serialization before writing the first byte to stdout.
+        let mut batch = Vec::new();
+        for record in records {
+            serde_json::to_writer(&mut batch, record).map_err(|_| ImportError::InvalidInput)?;
+            batch.push(b'\n');
+        }
+        Ok(batch)
+    }
+
+    fn report(code: u8, reason: &'static str) -> ExitCode {
+        let mut err = io::stderr().lock();
+        if writeln!(err, r#"{{"schema":1,"error":"{reason}"}}"#).is_err() || err.flush().is_err() {
+            return ExitCode::from(3);
+        }
+        ExitCode::from(code)
+    }
+
+    pub(super) fn fail(error: ImportError) -> ExitCode {
+        let reason = match error {
+            ImportError::InvalidOptions => "invalid_options",
+            ImportError::InvalidInput => "invalid_input",
+            ImportError::Limit => "limit",
+        };
+        report(2, reason)
+    }
+
+    pub(super) fn run(args: Options) -> ExitCode {
+        let options = ImportOptions {
+            origin: args.origin,
+            revision: args.revision,
+            project: args.project,
+            scope: args.scope,
+            tick: args.tick,
+        };
+        let mut bytes = Vec::new();
+        // Keep one extra byte so the importer can reject a file with a valid prefix.
+        if io::stdin()
+            .lock()
+            .take(MAX_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return report(3, "io");
+        }
+        let batch = match import_rollout(&bytes, &options).and_then(|file| stage(&file.records)) {
+            Ok(batch) => batch,
+            Err(error) => return fail(error),
+        };
+        let mut out = io::stdout().lock();
+        if out.write_all(&batch).is_err() || out.flush().is_err() {
+            return report(3, "io");
+        }
+        ExitCode::SUCCESS
+    }
 }
 
 mod verify {
@@ -253,13 +339,15 @@ mod verify {
 fn main() -> ExitCode {
     // Even a trailing option terminator or help flag is an extra argument here.
     let mut args = std::env::args_os();
-    let verifying = args.nth(1).is_some_and(|arg| arg == VERIFY_CODEX);
+    let command = args.nth(1);
+    let verifying = command.as_ref().is_some_and(|arg| arg == VERIFY_CODEX);
     let result = match Cli::try_parse() {
         _ if verifying && args.next().is_some() => Err(Error::InvalidQuery),
         Ok(cli) => match cli.command {
             Command::Search(options) => execute(Mode::Search, options),
             Command::Trace(options) => execute(Mode::Trace, options),
             Command::VerifyCodex => return verify::run(),
+            Command::ImportCodex(options) => return import::run(options),
         },
         Err(error)
             if matches!(
@@ -272,6 +360,9 @@ fn main() -> ExitCode {
             } else {
                 ExitCode::FAILURE
             };
+        }
+        Err(_) if command.as_ref().is_some_and(|arg| arg == IMPORT_CODEX) => {
+            return import::fail(ImportError::InvalidOptions);
         }
         Err(_) => Err(Error::InvalidQuery),
     };
