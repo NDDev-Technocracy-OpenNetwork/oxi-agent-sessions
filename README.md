@@ -30,9 +30,28 @@ The first command recovers the original answer at an earlier observation tick. I
 - Supply a previous `generation` with `--generation` to reject a changed snapshot. A changed question, scope or time still needs a new query.
 - Success returns one schema 1 JSON object. Invalid requests or input return a JSON error and exit 2. The CLI does not echo the offending input in errors.
 
+## Import one fictional Codex rollout
+
+`import-codex` reads one explicitly supplied text-only stream and writes ordinary
+event records. For example, with a fictional file matching the
+[import contract](CONTRACT.md#fictional-codex-import) and a fresh output path,
+check the producer's exit status before searching.
+
+```sh
+"$tool" import-codex --origin west --revision 1 --project gallery --scope stage --tick 1 \
+  < example-rollout.jsonl > notes.jsonl &&
+"$tool" search --project gallery --scope stage --query 'paint samples' < notes.jsonl
+```
+
+This accepts a narrow [Codex rollout](https://github.com/openai/codex/blob/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/rollout/src/recorder.rs#L2317-L2357)
+shape. Files with tools, extra metadata, multiple content blocks or unsupported
+events fail as a whole. Keep the original bytes to locate the cited record.
+The caller supplies the origin, revision, project, scope and synthetic clock.
+Imported messages are notes with no witnesses or inferred decisions.
+
 ## Check a fictional Codex citation
 
-Use `verify-codex` when you already have an independent reference to a passage. It checks the bytes of one file supplied on stdin. It never looks for sessions. For a library call, pass the expected binding and the complete set of candidates to `codex::check_bytes`.
+Use `verify-codex` when you already have an independent reference to a passage. It checks the bytes of one file supplied on stdin. It never looks for sessions. For a library call, pass the expected binding and the complete set of candidates to `codex::check_bytes`. This command has its own strict format. A paginated file accepted by the importer does not fit the byte-check schema.
 
 The first line is a JSON header with the expected binding and the observed origin and revision for each candidate. Use an independent, trusted source for the binding. With exactly one candidate, append the unmodified JSONL file, including its final LF. File offsets start at zero just after the header LF.
 

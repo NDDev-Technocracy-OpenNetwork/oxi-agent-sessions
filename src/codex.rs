@@ -1,4 +1,4 @@
-//! Check a literal span of a caller-supplied fictional Codex JSONL file.
+//! Import a fictional Codex rollout or check a literal span in a supplied file.
 //!
 //! Byte equality depends on an independently trusted binding. It establishes
 //! neither identity nor authorization, access, freshness or decision authority.
@@ -9,6 +9,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::marker::PhantomData;
+
+mod import;
+pub use import::{ImportError, ImportOptions, Imported, Location, import_rollout};
 
 /// Maximum size of one source file, including every line feed.
 pub const MAX_FILE_BYTES: usize = 1_048_576;
