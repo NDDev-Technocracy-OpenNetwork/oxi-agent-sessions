@@ -1259,4 +1259,415 @@ mod unified_and_bind_tests {
             failure(out, 3, "io");
         }
     }
+
+    #[test]
+    fn import_and_bind_telemetry_reconcile_counts_outcomes_and_byte_exactness() {
+        use oxi_agent_sessions::codex::{
+            BindTelemetry, ImportOutcome, ImportTelemetry, SkippedRowCounts,
+            compose_structural_records_with_telemetry, import_rollout_with_telemetry,
+        };
+
+        // 1 header + 11 skipped rows (distinct count per kind) + 3 messages = 15 lines.
+        let file = format!(
+            "{S3_HEADER}\n{S3_TURN}\n{S3_TURN}\n{S3_EVENT}\n{S3_CALL}\n{S3_CALL}\n{S3_CALL}\n\
+             {S3_CALL_OUT}\n{S3_CALL_OUT}\n{S3_REASONING}\n{S3_DEV}\n{S3_DEV}\n{S3_Q}\n{S3_R1}\n{S3_R2}\n"
+        );
+        let bytes = file.as_bytes();
+        let expected_skipped = SkippedRowCounts {
+            turn_context: 2,
+            event_msg: 1,
+            function_call: 3,
+            function_call_output: 2,
+            reasoning: 1,
+            developer_message: 2,
+        };
+        let opts = options();
+
+        // 1. Library import_rollout_with_telemetry (Unified Ok + Strict Ok + all error outcomes).
+        let (imp_res, imp_tel) =
+            import_rollout_with_telemetry(bytes, &opts, RolloutProfile::Unified);
+        let imported = imp_res.unwrap();
+        assert_eq!(
+            imported,
+            import_rollout_with_profile(bytes, &opts, RolloutProfile::Unified).unwrap()
+        );
+        assert_eq!(
+            imp_tel,
+            ImportTelemetry {
+                schema: 1,
+                profile: RolloutProfile::Unified,
+                total_lines: 15,
+                file_bytes: bytes.len(),
+                messages_emitted: 3,
+                rows_skipped_non_message: 11,
+                rows_skipped_by_kind: expected_skipped,
+                outcome: ImportOutcome::Ok,
+            }
+        );
+
+        let s2 = rollout();
+        let (s2_res, s2_tel) =
+            import_rollout_with_telemetry(s2.as_bytes(), &opts, RolloutProfile::Strict);
+        assert!(s2_res.is_ok());
+        assert_eq!(
+            s2_tel,
+            ImportTelemetry {
+                schema: 1,
+                profile: RolloutProfile::Strict,
+                total_lines: 3,
+                file_bytes: s2.len(),
+                messages_emitted: 2,
+                rows_skipped_non_message: 0,
+                rows_skipped_by_kind: SkippedRowCounts::default(),
+                outcome: ImportOutcome::Ok,
+            }
+        );
+
+        let mut bad_opts = opts.clone();
+        bad_opts.revision = 0;
+        let (err_opt, tel_opt) =
+            import_rollout_with_telemetry(bytes, &bad_opts, RolloutProfile::Unified);
+        assert_eq!(err_opt, Err(InvalidOptions));
+        assert_eq!(tel_opt.outcome, ImportOutcome::InvalidOptions);
+        assert_eq!(tel_opt.messages_emitted, 0);
+        assert_eq!(tel_opt.total_lines, 0);
+
+        let bad_mid = format!("{S3_HEADER}\n{S3_TURN}\nnot-json\n");
+        let (err_in, tel_in) =
+            import_rollout_with_telemetry(bad_mid.as_bytes(), &opts, RolloutProfile::Unified);
+        assert_eq!(err_in, Err(InvalidInput));
+        assert_eq!(tel_in.outcome, ImportOutcome::InvalidInput);
+        assert_eq!(tel_in.total_lines, 3);
+        assert_eq!(tel_in.messages_emitted, 0);
+        assert_eq!(tel_in.rows_skipped_by_kind.turn_context, 1);
+        assert_eq!(tel_in.rows_skipped_non_message, 1);
+
+        let oversized = vec![b'a'; oxi_agent_sessions::codex::MAX_FILE_BYTES + 1];
+        let (err_lim, tel_lim) =
+            import_rollout_with_telemetry(&oversized, &opts, RolloutProfile::Unified);
+        assert_eq!(err_lim, Err(Limit));
+        assert_eq!(tel_lim.outcome, ImportOutcome::Limit);
+        assert_eq!(tel_lim.messages_emitted, 0);
+        assert_eq!(tel_lim.file_bytes, oversized.len());
+
+        // 2. CLI import-codex byte-exactness + single-line stderr on error with --emit-telemetry.
+        let import_base = [IMPORT, &["--profile", "unified"]].concat();
+        let import_tel_args = [&import_base[..], &["--emit-telemetry"]].concat();
+        let out_without = run(&import_base, bytes);
+        let out_with = run(&import_tel_args, bytes);
+        assert_eq!(out_without.status.code(), Some(0));
+        assert_eq!(out_with.status.code(), Some(0));
+        assert!(out_without.stderr.is_empty());
+        assert_eq!(out_with.stdout, out_without.stdout);
+        let cli_imp_tel: ImportTelemetry = serde_json::from_slice(&out_with.stderr).unwrap();
+        assert_eq!(cli_imp_tel, imp_tel);
+
+        // Exit 2 error with --emit-telemetry emits ONLY the existing error JSON line on stderr.
+        failure(
+            run(&import_tel_args, bad_mid.as_bytes()),
+            2,
+            "invalid_input",
+        );
+        failure(run(&import_tel_args, &oversized), 2, "limit");
+
+        // 3. Library compose_structural_records_with_telemetry (0 links, 3 links, InvalidInput).
+        let file_sha = sha256_hex(bytes);
+        let q_sha = sha256_hex(b"Which glaze finish should we fire?\nNeed kiln choice today.");
+        let r1_sha = sha256_hex(b"Use matte cobalt.");
+        let r2_sha = sha256_hex(b"Switch to satin ochre instead.");
+        let links: Vec<StructuralLink> = serde_json::from_value(json!([
+            {"line": 13, "content_sha256": q_sha, "kind": "question"},
+            {"line": 14, "content_sha256": r1_sha, "kind": "reply", "reply_to_line": 13},
+            {"line": 15, "content_sha256": r2_sha, "kind": "reply", "reply_to_line": 13, "supersedes_line": 14}
+        ]))
+        .unwrap();
+
+        let (bind_zero_res, bind_zero_tel) =
+            compose_structural_records_with_telemetry(&imported, &file_sha, &[], imp_tel);
+        assert!(bind_zero_res.is_ok());
+        assert_eq!(bind_zero_tel.structural_links_applied, 0);
+        assert_eq!(bind_zero_tel.messages_emitted, 3);
+        assert_eq!(bind_zero_tel.outcome, ImportOutcome::Ok);
+
+        let (bind_res, bind_tel) =
+            compose_structural_records_with_telemetry(&imported, &file_sha, &links, imp_tel);
+        assert_eq!(
+            bind_res.unwrap(),
+            compose_structural_records(&imported, &file_sha, &links).unwrap()
+        );
+        assert_eq!(
+            bind_tel,
+            BindTelemetry {
+                schema: 1,
+                profile: RolloutProfile::Unified,
+                total_lines: 15,
+                file_bytes: bytes.len(),
+                messages_emitted: 3,
+                rows_skipped_non_message: 11,
+                rows_skipped_by_kind: expected_skipped,
+                structural_links_applied: 3,
+                outcome: ImportOutcome::Ok,
+            }
+        );
+
+        let (bind_err, bind_err_tel) =
+            compose_structural_records_with_telemetry(&imported, &"0".repeat(64), &links, imp_tel);
+        assert_eq!(bind_err, Err(InvalidInput));
+        assert_eq!(bind_err_tel.outcome, ImportOutcome::InvalidInput);
+        assert_eq!(bind_err_tel.messages_emitted, 0);
+        assert_eq!(bind_err_tel.structural_links_applied, 0);
+
+        // 4. CLI bind-codex byte-exactness (omitted, false, true) + clean exit-2 error.
+        let base_hdr = json!({
+            "schema": 1,
+            "profile": "unified",
+            "origin": "Bay-7",
+            "revision": 23,
+            "project": "harbor",
+            "scope": "pier",
+            "tick": 42,
+            "file_sha256": file_sha,
+            "links": [
+                {"line": 13, "content_sha256": q_sha, "kind": "question"},
+                {"line": 14, "content_sha256": r1_sha, "kind": "reply", "reply_to_line": 13},
+                {"line": 15, "content_sha256": r2_sha, "kind": "reply", "reply_to_line": 13, "supersedes_line": 14}
+            ]
+        });
+        let mut false_hdr = base_hdr.clone();
+        false_hdr["emit_telemetry"] = json!(false);
+        let mut true_hdr = base_hdr.clone();
+        true_hdr["emit_telemetry"] = json!(true);
+
+        let b_default = run(BIND, &bind_input(&base_hdr, bytes));
+        let b_false = run(BIND, &bind_input(&false_hdr, bytes));
+        let b_true = run(BIND, &bind_input(&true_hdr, bytes));
+        assert_eq!(b_default.status.code(), Some(0));
+        assert_eq!(b_false.status.code(), Some(0));
+        assert_eq!(b_true.status.code(), Some(0));
+        assert!(b_default.stderr.is_empty());
+        assert!(b_false.stderr.is_empty());
+        assert_eq!(b_default.stdout, b_false.stdout);
+        assert_eq!(b_default.stdout, b_true.stdout);
+        let cli_bind_tel: BindTelemetry = serde_json::from_slice(&b_true.stderr).unwrap();
+        assert_eq!(cli_bind_tel, bind_tel);
+
+        // Exit 2 error with emit_telemetry=true emits ONLY the existing JSON error line on stderr.
+        let mut bad_sha_hdr = true_hdr.clone();
+        bad_sha_hdr["file_sha256"] = json!("0".repeat(64));
+        failure(
+            run(BIND, &bind_input(&bad_sha_hdr, bytes)),
+            2,
+            "invalid_input",
+        );
+
+        // Closed stderr pipe on opted-in import-codex and bind-codex exits 3 cleanly.
+        #[cfg(unix)]
+        {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let mut child = Command::new(BIN)
+                .args(import_tel_args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(writer)
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(bytes).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(3));
+
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let mut child = Command::new(BIN)
+                .args(BIND)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(writer)
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&bind_input(&true_hdr, bytes))
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(3));
+        }
+    }
+
+    #[test]
+    fn bind_header_rejects_invalid_or_duplicate_emit_telemetry_and_extra_cli_flag() {
+        let s3 = s3_rollout();
+        let file_sha = sha256_hex(s3.as_bytes());
+        let base_hdr = json!({
+            "schema": 1,
+            "profile": "unified",
+            "origin": "Bay-7",
+            "revision": 23,
+            "project": "harbor",
+            "scope": "pier",
+            "tick": 42,
+            "file_sha256": file_sha,
+            "links": []
+        });
+
+        for bad_val in [Value::Null, json!("true"), json!(1), json!([]), json!({})] {
+            let mut h = base_hdr.clone();
+            h["emit_telemetry"] = bad_val;
+            failure(
+                run(BIND, &bind_input(&h, s3.as_bytes())),
+                2,
+                "invalid_input",
+            );
+        }
+
+        let mut with_flag = base_hdr;
+        with_flag["emit_telemetry"] = json!(true);
+        let raw = with_flag.to_string();
+        for dup in [
+            raw.replace(
+                r#""emit_telemetry":true"#,
+                r#""emit_telemetry":true,"emit_telemetry":true"#,
+            ),
+            raw.replace(
+                r#""emit_telemetry":true"#,
+                r#""emit_telemetry":true,"\u0065mit_telemetry":false"#,
+            ),
+        ] {
+            let payload = [dup.as_bytes(), b"\n", s3.as_bytes()].concat();
+            failure(run(BIND, &payload), 2, "invalid_input");
+        }
+
+        // Positional 10-element JSON array (including emit_telemetry slot) is also rejected.
+        let pos = json!([
+            1,
+            "unified",
+            true,
+            "Bay-7",
+            23,
+            "harbor",
+            "pier",
+            42,
+            file_sha,
+            []
+        ]);
+        failure(
+            run(BIND, &bind_input(&pos, s3.as_bytes())),
+            2,
+            "invalid_input",
+        );
+
+        // Extra CLI argument --emit-telemetry on bind-codex fails closed as invalid_options.
+        failure(
+            run(&["bind-codex", "--emit-telemetry"], b""),
+            2,
+            "invalid_options",
+        );
+    }
+
+    #[test]
+    fn compose_structural_records_with_telemetry_validates_import_telemetry_fail_closed() {
+        use oxi_agent_sessions::codex::{
+            BindTelemetry, ImportOutcome, ImportTelemetry, MAX_FILE_BYTES, SkippedRowCounts,
+            compose_structural_records_with_telemetry, import_rollout_with_telemetry,
+        };
+
+        let s3 = s3_rollout();
+        let bytes = s3.as_bytes();
+        let (imported, valid_tel) =
+            import_rollout_with_telemetry(bytes, &options(), RolloutProfile::Unified);
+        let imported = imported.unwrap();
+        let file_sha = sha256_hex(bytes);
+
+        let overflowing_skipped = SkippedRowCounts {
+            turn_context: usize::MAX,
+            event_msg: 1,
+            ..SkippedRowCounts::default()
+        };
+        assert_eq!(overflowing_skipped.checked_total(), None);
+        assert_eq!(
+            valid_tel.rows_skipped_by_kind.checked_total(),
+            Some(valid_tel.rows_skipped_non_message)
+        );
+
+        let invalid_cases = [
+            // outcome != Ok
+            ImportTelemetry {
+                outcome: ImportOutcome::InvalidInput,
+                ..valid_tel
+            },
+            // schema != 1
+            ImportTelemetry {
+                schema: 2,
+                ..valid_tel
+            },
+            // mismatched messages_emitted
+            ImportTelemetry {
+                messages_emitted: valid_tel.messages_emitted + 1,
+                total_lines: valid_tel.total_lines + 1,
+                ..valid_tel
+            },
+            // mismatched rows_skipped_non_message
+            ImportTelemetry {
+                rows_skipped_non_message: valid_tel.rows_skipped_non_message + 1,
+                ..valid_tel
+            },
+            // mismatched total_lines
+            ImportTelemetry {
+                total_lines: valid_tel.total_lines + 1,
+                ..valid_tel
+            },
+            // total_lines > MAX_LINES (2048)
+            ImportTelemetry {
+                rows_skipped_by_kind: SkippedRowCounts {
+                    turn_context: 2046,
+                    ..SkippedRowCounts::default()
+                },
+                rows_skipped_non_message: 2046,
+                total_lines: 1 + valid_tel.messages_emitted + 2046,
+                ..valid_tel
+            },
+            // file_bytes == 0
+            ImportTelemetry {
+                file_bytes: 0,
+                ..valid_tel
+            },
+            // file_bytes > MAX_FILE_BYTES
+            ImportTelemetry {
+                file_bytes: MAX_FILE_BYTES + 1,
+                ..valid_tel
+            },
+            // Strict profile with non-zero skipped rows
+            ImportTelemetry {
+                profile: RolloutProfile::Strict,
+                ..valid_tel
+            },
+            // Overflowing SkippedRowCounts (usize::MAX)
+            ImportTelemetry {
+                rows_skipped_by_kind: overflowing_skipped,
+                rows_skipped_non_message: usize::MAX,
+                ..valid_tel
+            },
+        ];
+
+        for bad_tel in invalid_cases {
+            let expected = BindTelemetry {
+                schema: 1,
+                profile: bad_tel.profile,
+                total_lines: 0,
+                file_bytes: 0,
+                messages_emitted: 0,
+                rows_skipped_non_message: 0,
+                rows_skipped_by_kind: SkippedRowCounts::default(),
+                structural_links_applied: 0,
+                outcome: ImportOutcome::InvalidInput,
+            };
+            assert_eq!(
+                compose_structural_records_with_telemetry(&imported, &file_sha, &[], bad_tel),
+                (Err(InvalidInput), expected),
+                "{bad_tel:?}"
+            );
+        }
+    }
 }

@@ -131,6 +131,75 @@ pub enum Status {
     Conflict,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorKind {
+    Id,
+    Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionOutcome {
+    ExactId,
+    SearchCandidates,
+    UniqueQuestion,
+    AmbiguousQuestionTie,
+    FallbackNonQuestion,
+    NoMatch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryGap {
+    NoMatch,
+    ReadLimit,
+    ByteLimit,
+    MissingEvidence,
+    MissingQuestion,
+    AmbiguousQuestion,
+    AmbiguousMatch,
+    NoDirectReply,
+    InvalidPrecedence,
+}
+
+impl QueryGap {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NoMatch => "no_match",
+            Self::ReadLimit => "read_limit",
+            Self::ByteLimit => "byte_limit",
+            Self::MissingEvidence => "missing_evidence",
+            Self::MissingQuestion => "missing_question",
+            Self::AmbiguousQuestion => "ambiguous_question",
+            Self::AmbiguousMatch => "ambiguous_match",
+            Self::NoDirectReply => "no_direct_reply",
+            Self::InvalidPrecedence => "invalid_precedence",
+        }
+    }
+}
+
+/// Closed numeric and enum counters for one completed query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryTelemetry {
+    pub schema: u8,
+    pub mode: Mode,
+    pub anchor_kind: AnchorKind,
+    pub scanned_rows: usize,
+    pub candidates_ranked: usize,
+    pub components_considered: usize,
+    pub question_components_matched: usize,
+    pub selection_outcome: SelectionOutcome,
+    pub reads: usize,
+    pub evidence_bytes: usize,
+    pub evidence_count: usize,
+    pub status: Status,
+    pub gap: Option<QueryGap>,
+    pub complete: bool,
+    pub fallback_used: bool,
+}
+
 /// A citation spans the entire UTF-8 text at [0, end). Digest covers those bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Citation {
@@ -233,6 +302,14 @@ impl Snapshot {
     }
 
     pub fn query(&self, request: &Request) -> Result<Response, Error> {
+        self.query_with_telemetry(request)
+            .map(|(response, _)| response)
+    }
+
+    pub fn query_with_telemetry(
+        &self,
+        request: &Request,
+    ) -> Result<(Response, QueryTelemetry), Error> {
         if request
             .expected_generation
             .as_ref()
@@ -254,6 +331,10 @@ impl Snapshot {
             return Err(Error::InvalidQuery);
         }
         let view = self.view(request);
-        Ok(query::evaluate(&view, request, &self.generation))
+        Ok(query::evaluate_with_telemetry(
+            &view,
+            request,
+            &self.generation,
+        ))
     }
 }

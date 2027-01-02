@@ -32,8 +32,23 @@ enum TextMatch<'a> {
 }
 
 enum TraceSeed<'a> {
-    Selected(&'a str),
+    UniqueQuestion(&'a str),
+    FallbackNonQuestion(&'a str),
     Ambiguous,
+}
+
+struct TraceSeedSelection<'a> {
+    seed: TraceSeed<'a>,
+    components_considered: usize,
+    question_components_matched: usize,
+}
+
+struct SelectionStats {
+    candidates_ranked: usize,
+    components_considered: usize,
+    question_components_matched: usize,
+    outcome: SelectionOutcome,
+    fallback_used: bool,
 }
 
 fn match_text<'a>(
@@ -105,7 +120,7 @@ fn select_trace_seed<'a>(
     hits: &[TextHit<'a>],
     seen_term: &mut [usize],
     mut stamp: usize,
-) -> TraceSeed<'a> {
+) -> TraceSeedSelection<'a> {
     let hit_terms: BTreeMap<&'a str, &[usize]> = hits
         .iter()
         .map(|hit| (hit.id, hit.terms.as_slice()))
@@ -115,11 +130,14 @@ fn select_trace_seed<'a>(
     let mut best_rank: Option<(usize, usize)> = None;
     let mut best_seed: Option<&'a str> = None;
     let mut tied = false;
+    let mut components_considered = 0usize;
+    let mut question_components_matched = 0usize;
 
     for hit in hits {
         if !visited.insert(hit.id) {
             continue;
         }
+        components_considered += 1;
         stamp += 1;
         let mut has_question = false;
         let mut component_terms = 0usize;
@@ -155,6 +173,7 @@ fn select_trace_seed<'a>(
             }
         }
         if has_question {
+            question_components_matched += 1;
             let rank = (component_terms, best_single);
             match best_rank.map(|current| rank.cmp(&current)) {
                 Some(Ordering::Less) => {}
@@ -168,10 +187,17 @@ fn select_trace_seed<'a>(
         }
     }
 
-    if tied {
+    let seed = if tied {
         TraceSeed::Ambiguous
+    } else if let Some(seed) = best_seed {
+        TraceSeed::UniqueQuestion(seed)
     } else {
-        TraceSeed::Selected(best_seed.unwrap_or(hits[0].id))
+        TraceSeed::FallbackNonQuestion(hits[0].id)
+    };
+    TraceSeedSelection {
+        seed,
+        components_considered,
+        question_components_matched,
     }
 }
 
@@ -193,7 +219,48 @@ fn links<'a>(view: &'a View<'_>) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
     edges
 }
 
+#[cfg(test)]
 pub(super) fn evaluate(view: &View, request: &Request, generation: &str) -> Response {
+    evaluate_with_telemetry(view, request, generation).0
+}
+
+pub(super) fn evaluate_with_telemetry(
+    view: &View,
+    request: &Request,
+    generation: &str,
+) -> (Response, QueryTelemetry) {
+    let anchor_kind = match request.anchor {
+        Anchor::Id(_) => AnchorKind::Id,
+        Anchor::Text(_) => AnchorKind::Text,
+    };
+    let finish = |mut response: Response, gap: Option<QueryGap>, selection: SelectionStats| {
+        response.gap = gap.map(|g| g.as_str().to_owned());
+        let telemetry = QueryTelemetry {
+            schema: 1,
+            mode: request.mode,
+            anchor_kind,
+            scanned_rows: response.work.scanned,
+            candidates_ranked: selection.candidates_ranked,
+            components_considered: selection.components_considered,
+            question_components_matched: selection.question_components_matched,
+            selection_outcome: selection.outcome,
+            reads: response.work.reads,
+            evidence_bytes: response.work.evidence_bytes,
+            evidence_count: response.evidence.len(),
+            status: response.status,
+            gap,
+            complete: response.complete,
+            fallback_used: selection.fallback_used,
+        };
+        (response, telemetry)
+    };
+    let no_match = SelectionStats {
+        candidates_ranked: 0,
+        components_considered: 0,
+        question_components_matched: 0,
+        outcome: SelectionOutcome::NoMatch,
+        fallback_used: false,
+    };
     let mut response = Response {
         schema: 1,
         generation: generation.to_owned(),
@@ -211,51 +278,122 @@ pub(super) fn evaluate(view: &View, request: &Request, generation: &str) -> Resp
             scanned: view.rows.len(),
         },
     };
-    let (mut queue, mut seen, edges) = match (&request.mode, &request.anchor) {
+    let (mut queue, mut seen, edges, selection) = match (&request.mode, &request.anchor) {
         (Mode::Search, Anchor::Id(id)) => {
             let Some(root) = origin(view, id) else {
-                response.gap = Some("no_match".into());
-                return response;
+                return finish(response, Some(QueryGap::NoMatch), no_match);
             };
-            (VecDeque::from([root]), BTreeSet::new(), BTreeMap::new())
+            (
+                VecDeque::from([root]),
+                BTreeSet::new(),
+                BTreeMap::new(),
+                SelectionStats {
+                    candidates_ranked: 0,
+                    components_considered: 0,
+                    question_components_matched: 0,
+                    outcome: SelectionOutcome::ExactId,
+                    fallback_used: false,
+                },
+            )
         }
         (Mode::Trace, Anchor::Id(id)) => {
             let Some(root) = origin(view, id) else {
-                response.gap = Some("no_match".into());
-                return response;
+                return finish(response, Some(QueryGap::NoMatch), no_match);
             };
-            (VecDeque::from([root]), BTreeSet::from([root]), links(view))
+            (
+                VecDeque::from([root]),
+                BTreeSet::from([root]),
+                links(view),
+                SelectionStats {
+                    candidates_ranked: 0,
+                    components_considered: 0,
+                    question_components_matched: 0,
+                    outcome: SelectionOutcome::ExactId,
+                    fallback_used: false,
+                },
+            )
         }
         (Mode::Search, Anchor::Text(query)) => match match_text(view, query, true) {
             TextMatch::Empty => {
-                response.gap = Some("no_match".into());
-                return response;
+                return finish(response, Some(QueryGap::NoMatch), no_match);
             }
-            TextMatch::Fallback(only) => (VecDeque::from([only]), BTreeSet::new(), BTreeMap::new()),
-            TextMatch::Ranked { hits, .. } => (
-                hits.into_iter().map(|hit| hit.id).collect(),
+            TextMatch::Fallback(only) => (
+                VecDeque::from([only]),
                 BTreeSet::new(),
                 BTreeMap::new(),
+                SelectionStats {
+                    candidates_ranked: 1,
+                    components_considered: 0,
+                    question_components_matched: 0,
+                    outcome: SelectionOutcome::SearchCandidates,
+                    fallback_used: true,
+                },
             ),
+            TextMatch::Ranked { hits, .. } => {
+                let candidates_ranked = hits.len();
+                (
+                    hits.into_iter().map(|hit| hit.id).collect(),
+                    BTreeSet::new(),
+                    BTreeMap::new(),
+                    SelectionStats {
+                        candidates_ranked,
+                        components_considered: 0,
+                        question_components_matched: 0,
+                        outcome: SelectionOutcome::SearchCandidates,
+                        fallback_used: false,
+                    },
+                )
+            }
         },
         (Mode::Trace, Anchor::Text(query)) => match match_text(view, query, false) {
             TextMatch::Empty | TextMatch::Fallback(_) => {
-                response.gap = Some("no_match".into());
-                return response;
+                return finish(response, Some(QueryGap::NoMatch), no_match);
             }
             TextMatch::Ranked {
                 hits,
                 mut seen_term,
                 stamp,
             } => {
+                let candidates_ranked = hits.len();
                 let edges = links(view);
-                match select_trace_seed(view, &edges, &hits, &mut seen_term, stamp) {
-                    TraceSeed::Selected(seed) => {
-                        (VecDeque::from([seed]), BTreeSet::from([seed]), edges)
-                    }
+                let selected = select_trace_seed(view, &edges, &hits, &mut seen_term, stamp);
+                match selected.seed {
+                    TraceSeed::UniqueQuestion(seed) => (
+                        VecDeque::from([seed]),
+                        BTreeSet::from([seed]),
+                        edges,
+                        SelectionStats {
+                            candidates_ranked,
+                            components_considered: selected.components_considered,
+                            question_components_matched: selected.question_components_matched,
+                            outcome: SelectionOutcome::UniqueQuestion,
+                            fallback_used: false,
+                        },
+                    ),
+                    TraceSeed::FallbackNonQuestion(seed) => (
+                        VecDeque::from([seed]),
+                        BTreeSet::from([seed]),
+                        edges,
+                        SelectionStats {
+                            candidates_ranked,
+                            components_considered: selected.components_considered,
+                            question_components_matched: selected.question_components_matched,
+                            outcome: SelectionOutcome::FallbackNonQuestion,
+                            fallback_used: false,
+                        },
+                    ),
                     TraceSeed::Ambiguous => {
-                        response.gap = Some("ambiguous_match".into());
-                        return response;
+                        return finish(
+                            response,
+                            Some(QueryGap::AmbiguousMatch),
+                            SelectionStats {
+                                candidates_ranked,
+                                components_considered: selected.components_considered,
+                                question_components_matched: selected.question_components_matched,
+                                outcome: SelectionOutcome::AmbiguousQuestionTie,
+                                fallback_used: false,
+                            },
+                        );
                     }
                 }
             }
@@ -266,10 +404,10 @@ pub(super) fn evaluate(view: &View, request: &Request, generation: &str) -> Resp
         .iter()
         .filter_map(|id| origin(view, id))
         .collect();
+    let mut gap = None;
     while let Some(id) = queue.pop_front() {
         if response.work.reads >= request.max_reads {
-            response.gap = Some("read_limit".into());
-            return response;
+            return finish(response, Some(QueryGap::ReadLimit), selection);
         }
         // Charge the attempted read even when this citation does not fit.
         response.work.reads += 1;
@@ -278,13 +416,12 @@ pub(super) fn evaluate(view: &View, request: &Request, generation: &str) -> Resp
             serde_json::to_vec(&citation).expect("citation has only JSON-compatible fields");
         let added = encoded.len() + usize::from(!response.evidence.is_empty());
         if response.work.evidence_bytes + added > request.max_bytes {
-            response.gap = Some("byte_limit".into());
-            return response;
+            return finish(response, Some(QueryGap::ByteLimit), selection);
         }
         response.work.evidence_bytes += added;
         response.evidence.push(citation);
         if blocked.contains(id) {
-            response.gap = Some("missing_evidence".into());
+            gap = Some(QueryGap::MissingEvidence);
         }
         if let Some(neighbors) = edges.get(id) {
             for &neighbor in neighbors {
@@ -294,26 +431,24 @@ pub(super) fn evaluate(view: &View, request: &Request, generation: &str) -> Resp
             }
         }
     }
-    response.complete = response.gap.is_none();
+    response.complete = gap.is_none();
     if response.complete && request.mode == Mode::Trace {
-        decide(&mut response);
+        gap = decide(&mut response);
     }
-    response
+    finish(response, gap, selection)
 }
 
 // Only a complete trace can reach this step. The ranking has no role here.
-fn decide(response: &mut Response) {
+fn decide(response: &mut Response) -> Option<QueryGap> {
     let mut questions = response
         .evidence
         .iter()
         .filter(|row| row.event.kind == Kind::Question);
     let Some(question) = questions.next() else {
-        response.gap = Some("missing_question".into());
-        return;
+        return Some(QueryGap::MissingQuestion);
     };
     if questions.next().is_some() {
-        response.gap = Some("ambiguous_question".into());
-        return;
+        return Some(QueryGap::AmbiguousQuestion);
     }
 
     let mut answers = BTreeMap::new();
@@ -332,8 +467,7 @@ fn decide(response: &mut Response) {
         }
     }
     if answers.is_empty() {
-        response.gap = Some("no_direct_reply".into());
-        return;
+        return Some(QueryGap::NoDirectReply);
     }
 
     // Edges point from a replacement to the answer it retires. Peel off
@@ -342,8 +476,7 @@ fn decide(response: &mut Response) {
     for &target in answers.values().flatten().flatten() {
         let Some(count) = incoming.get_mut(target) else {
             // An explicit replacement needs an eligible answer on both ends.
-            response.gap = Some("invalid_precedence".into());
-            return;
+            return Some(QueryGap::InvalidPrecedence);
         };
         *count += 1;
     }
@@ -353,7 +486,7 @@ fn decide(response: &mut Response) {
         .collect();
     if ready.len() != 1 {
         response.status = Status::Conflict;
-        return;
+        return None;
     }
     let current = ready[0];
     let mut processed = 0;
@@ -375,6 +508,7 @@ fn decide(response: &mut Response) {
     } else {
         response.status = Status::Conflict;
     }
+    None
 }
 
 #[cfg(test)]

@@ -1282,4 +1282,270 @@ mod unified_profile_tests {
             Err(Gap::Limit)
         );
     }
+
+    #[test]
+    fn verify_telemetry_reconciles_all_outcomes_skipped_kinds_and_opt_in_byte_exactness() {
+        use oxi_agent_sessions::codex::{
+            SkippedRowCounts, VerifyOutcome, VerifyTelemetry, check_bytes_with_telemetry,
+        };
+
+        // 1 header + 11 skipped rows (distinct count per kind) + 2 messages = 14 lines.
+        let file = format!(
+            "{S3_HEADER}\n{S3_TURN}\n{S3_TURN}\n{S3_EVENT}\n{S3_CALL}\n{S3_CALL}\n{S3_CALL}\n\
+             {S3_CALL_OUT}\n{S3_CALL_OUT}\n{S3_REASONING}\n{S3_DEV}\n{S3_DEV}\n{S3_USER}\n{S3_REPLY}\n"
+        );
+        let bytes = file.as_bytes();
+        let expected_skipped = SkippedRowCounts {
+            turn_context: 2,
+            event_msg: 1,
+            function_call: 3,
+            function_call_output: 2,
+            reasoning: 1,
+            developer_message: 2,
+        };
+        let reply_text = "Part alpha\nPart beta: glaze-oak";
+        let oak_start = reply_text.find("glaze-oak").unwrap();
+        let oak_end = oak_start + "glaze-oak".len();
+        let oak_raw = file.find("glaze-oak").unwrap();
+        let b = Binding {
+            origin: ORIGIN.into(),
+            revision: 7,
+            session: S3_SESSION.into(),
+            message: "a-multi-2".into(),
+            role: "assistant".into(),
+            line: 14,
+            start: oak_start,
+            end: oak_end,
+            file_sha256: hash(bytes),
+            content_sha256: hash(reply_text.as_bytes()),
+            span_sha256: hash(b"glaze-oak"),
+        };
+
+        // Library BytesMatch under Unified.
+        let (res, tel) = check_bytes_with_telemetry(&b, &[source(bytes)], RolloutProfile::Unified);
+        assert_eq!(
+            res,
+            Ok(Offsets {
+                line: 14,
+                decoded: [oak_start, oak_end],
+                raw: [oak_raw, oak_raw + 9],
+            })
+        );
+        assert_eq!(
+            tel,
+            VerifyTelemetry {
+                schema: 1,
+                profile: RolloutProfile::Unified,
+                candidate_count: 1,
+                scanned_lines: 14,
+                file_bytes: bytes.len(),
+                rows_skipped_non_message: 11,
+                rows_skipped_by_kind: expected_skipped,
+                outcome: VerifyOutcome::BytesMatch,
+            }
+        );
+
+        // Library outcomes: Missing, Ambiguous, InvalidBinding, Mismatch, NotLiteral, Malformed, Limit.
+        let (r_miss, t_miss) = check_bytes_with_telemetry(&b, &[], RolloutProfile::Unified);
+        assert_eq!(r_miss, Err(Gap::Missing));
+        assert_eq!(t_miss.candidate_count, 0);
+        assert_eq!(t_miss.file_bytes, 0);
+        assert_eq!(t_miss.scanned_lines, 0);
+        assert_eq!(t_miss.outcome, VerifyOutcome::Missing);
+
+        let (r_amb, t_amb) = check_bytes_with_telemetry(
+            &b,
+            &[source(bytes), source(bytes)],
+            RolloutProfile::Unified,
+        );
+        assert_eq!(r_amb, Err(Gap::Ambiguous));
+        assert_eq!(t_amb.candidate_count, 2);
+        assert_eq!(t_amb.file_bytes, 0);
+        assert_eq!(t_amb.scanned_lines, 0);
+        assert_eq!(t_amb.outcome, VerifyOutcome::Ambiguous);
+
+        let mut bad_binding = b.clone();
+        bad_binding.line = 1;
+        let (r_inv, t_inv) =
+            check_bytes_with_telemetry(&bad_binding, &[source(bytes)], RolloutProfile::Unified);
+        assert_eq!(r_inv, Err(Gap::InvalidBinding));
+        assert_eq!(t_inv.outcome, VerifyOutcome::InvalidBinding);
+        assert_eq!(t_inv.scanned_lines, 0);
+        assert_eq!(t_inv.file_bytes, bytes.len());
+
+        let mut mismatch_b = b.clone();
+        mismatch_b.span_sha256 = "0".repeat(64);
+        let (r_mm, t_mm) =
+            check_bytes_with_telemetry(&mismatch_b, &[source(bytes)], RolloutProfile::Unified);
+        assert_eq!(r_mm, Err(Gap::Mismatch));
+        assert_eq!(t_mm.outcome, VerifyOutcome::Mismatch);
+        assert_eq!(t_mm.scanned_lines, 14);
+        assert_eq!(t_mm.rows_skipped_by_kind, expected_skipped);
+
+        let cross_start = reply_text.find("alpha\nPart").unwrap();
+        let cross_end = cross_start + "alpha\nPart".len();
+        let cross_b = Binding {
+            start: cross_start,
+            end: cross_end,
+            span_sha256: hash(b"alpha\nPart"),
+            ..b.clone()
+        };
+        let (r_nl, t_nl) =
+            check_bytes_with_telemetry(&cross_b, &[source(bytes)], RolloutProfile::Unified);
+        assert_eq!(r_nl, Err(Gap::NotLiteral));
+        assert_eq!(t_nl.outcome, VerifyOutcome::NotLiteral);
+        assert_eq!(t_nl.scanned_lines, 14);
+        assert_eq!(t_nl.rows_skipped_non_message, 11);
+
+        let bad_file = format!("{S3_HEADER}\n{S3_TURN}\nnot-json\n");
+        let (r_mal, t_mal) =
+            check_bytes_with_telemetry(&b, &[source(bad_file.as_bytes())], RolloutProfile::Unified);
+        assert_eq!(r_mal, Err(Gap::Malformed));
+        assert_eq!(t_mal.outcome, VerifyOutcome::Malformed);
+        assert_eq!(t_mal.scanned_lines, 3);
+        assert_eq!(t_mal.rows_skipped_by_kind.turn_context, 1);
+        assert_eq!(t_mal.rows_skipped_non_message, 1);
+
+        let oversized = vec![b'x'; MAX_FILE_BYTES + 1];
+        let (r_lim, t_lim) =
+            check_bytes_with_telemetry(&b, &[source(&oversized)], RolloutProfile::Strict);
+        assert_eq!(r_lim, Err(Gap::Limit));
+        assert_eq!(t_lim.outcome, VerifyOutcome::Limit);
+        assert_eq!(t_lim.profile, RolloutProfile::Strict);
+        assert_eq!(t_lim.file_bytes, MAX_FILE_BYTES + 1);
+        assert_eq!(t_lim.scanned_lines, 0);
+
+        // Strict BytesMatch counts scanned_lines and zero skipped rows.
+        let s1 = document();
+        let s1_b = reference(s1.as_bytes());
+        let (r_s1, t_s1) =
+            check_bytes_with_telemetry(&s1_b, &[source(s1.as_bytes())], RolloutProfile::Strict);
+        assert!(r_s1.is_ok());
+        assert_eq!(t_s1.profile, RolloutProfile::Strict);
+        assert_eq!(t_s1.scanned_lines, 3);
+        assert_eq!(t_s1.rows_skipped_non_message, 0);
+        assert_eq!(t_s1.rows_skipped_by_kind, SkippedRowCounts::default());
+        assert_eq!(t_s1.outcome, VerifyOutcome::BytesMatch);
+
+        // CLI byte-exactness: omitted and explicit false produce identical stdout and empty stderr;
+        // emit_telemetry=true produces identical stdout + VerifyTelemetry on stderr for BOTH exit 0 and exit 1!
+        let base_hdr = header_with_profile(&b, ORIGIN, 7, json!("unified"));
+        let mut false_hdr = base_hdr.clone();
+        false_hdr["emit_telemetry"] = json!(false);
+        let mut true_hdr = base_hdr.clone();
+        true_hdr["emit_telemetry"] = json!(true);
+
+        let out_default = request(&base_hdr.to_string(), bytes);
+        let out_false = request(&false_hdr.to_string(), bytes);
+        let out_true = request(&true_hdr.to_string(), bytes);
+        assert_eq!(out_default.status.code(), Some(0));
+        assert_eq!(out_false.status.code(), Some(0));
+        assert_eq!(out_true.status.code(), Some(0));
+        assert!(out_default.stderr.is_empty());
+        assert!(out_false.stderr.is_empty());
+        assert_eq!(out_default.stdout, out_false.stdout);
+        assert_eq!(out_default.stdout, out_true.stdout);
+        let cli_tel: VerifyTelemetry = serde_json::from_slice(&out_true.stderr).unwrap();
+        assert_eq!(cli_tel, tel);
+
+        // Exit 1 (`not_literal` and `missing`) with emit_telemetry=true emits VerifyTelemetry on stderr.
+        let nl_hdr_default = header_with_profile(&cross_b, ORIGIN, 7, json!("unified"));
+        let mut nl_hdr_true = nl_hdr_default.clone();
+        nl_hdr_true["emit_telemetry"] = json!(true);
+        let nl_without = request(&nl_hdr_default.to_string(), bytes);
+        let nl_with = request(&nl_hdr_true.to_string(), bytes);
+        assert_eq!(nl_without.status.code(), Some(1));
+        assert_eq!(nl_with.status.code(), Some(1));
+        assert!(nl_without.stderr.is_empty());
+        assert_eq!(nl_with.stdout, nl_without.stdout);
+        let nl_tel: VerifyTelemetry = serde_json::from_slice(&nl_with.stderr).unwrap();
+        assert_eq!(nl_tel, t_nl);
+
+        let mut miss_hdr = true_hdr.clone();
+        miss_hdr["candidates"] = json!([]);
+        let miss_out = request(&miss_hdr.to_string(), b"");
+        assert_eq!(miss_out.status.code(), Some(1));
+        let miss_tel: VerifyTelemetry = serde_json::from_slice(&miss_out.stderr).unwrap();
+        assert_eq!(miss_tel, t_miss);
+
+        // Exit 2 (`invalid_header`) keeps stderr empty even when emit_telemetry=true.
+        let mut bad_schema = true_hdr.clone();
+        bad_schema["schema"] = json!(2);
+        let inv_out = request(&bad_schema.to_string(), bytes);
+        assert_eq!(inv_out.status.code(), Some(2));
+        assert!(inv_out.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&inv_out.stdout).unwrap(),
+            json!({"schema": 1, "status": "unknown", "reason": "invalid_header"})
+        );
+
+        // Closed stderr pipe on opted-in verify-codex exits 3 cleanly.
+        #[cfg(unix)]
+        {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let mut child = Command::new(BIN)
+                .arg(VERIFY)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(writer)
+                .spawn()
+                .unwrap();
+            let payload = [true_hdr.to_string().as_bytes(), b"\n", bytes].concat();
+            child.stdin.take().unwrap().write_all(&payload).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(3));
+        }
+    }
+
+    #[test]
+    fn verify_header_rejects_invalid_or_duplicate_emit_telemetry_and_extra_cli_flag() {
+        let s1 = document();
+        let bytes = s1.as_bytes();
+        let b = reference(bytes);
+        let base = header(&b);
+
+        for bad_val in [Value::Null, json!("true"), json!(1), json!([]), json!({})] {
+            let mut h = base.clone();
+            h["emit_telemetry"] = bad_val;
+            let out = request(&h.to_string(), bytes);
+            assert_eq!(out.status.code(), Some(2));
+            assert!(out.stderr.is_empty());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                json!({"schema": 1, "status": "unknown", "reason": "invalid_header"})
+            );
+        }
+
+        let mut with_flag = base;
+        with_flag["emit_telemetry"] = json!(true);
+        let raw = with_flag.to_string();
+        for dup in [
+            raw.replace(
+                r#""emit_telemetry":true"#,
+                r#""emit_telemetry":true,"emit_telemetry":true"#,
+            ),
+            raw.replace(
+                r#""emit_telemetry":true"#,
+                r#""emit_telemetry":true,"\u0065mit_telemetry":false"#,
+            ),
+        ] {
+            let out = request(&dup, bytes);
+            assert_eq!(out.status.code(), Some(2));
+            assert!(out.stderr.is_empty());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                json!({"schema": 1, "status": "unknown", "reason": "invalid_header"})
+            );
+        }
+
+        // Extra CLI argument --emit-telemetry on verify-codex stays rejected.
+        let extra = run(&[VERIFY, "--emit-telemetry"], b"");
+        assert_eq!(extra.status.code(), Some(2));
+        assert!(extra.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&extra.stdout).unwrap(),
+            json!({"schema": 1, "error": "invalid_query"})
+        );
+    }
 }

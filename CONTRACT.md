@@ -116,3 +116,36 @@ seam is strictly structural: it rejects `witness`, `actor`, `delivery` and
 unwitnessed and untrusted (`actor: unknown`, `delivery: unknown`,
 `witnessed_at: null`) until an independent authorized external witness
 stream separately supplies `Record::Witness` records to `Snapshot::apply`.
+
+## Operational telemetry
+
+Operational telemetry is opt-in and disabled by default. Without opting in,
+stdout and stderr across all five subcommands remain byte-identical to the
+default contract. Enabling telemetry leaves stdout byte-identical and writes
+exactly one compact schema-1 JSON object followed by LF to stderr:
+
+- `search` and `trace` accept `--emit-telemetry` and emit `QueryTelemetry` on
+  exit `0` (including evidence gaps). On exit `2` errors, stderr stays empty.
+- `import-codex` accepts `--emit-telemetry` and emits `ImportTelemetry` on
+  exit `0`. On exit `2` errors, stderr contains only the existing JSON error.
+- `verify-codex` accepts an optional boolean `"emit_telemetry"` field in its
+  first-line JSON header (default `false`; explicit `null`, non-boolean values
+  and duplicate keys fail as `invalid_header`) and emits `VerifyTelemetry` on
+  exit `0` (`bytes_match`) and exit `1` (`unknown` gaps). On exit `2`, stderr
+  stays empty.
+- `bind-codex` accepts an optional boolean `"emit_telemetry"` field in its
+  first-line JSON header (default `false`; explicit `null`, non-boolean values
+  and duplicate keys fail as `invalid_input`) and emits `BindTelemetry` on
+  exit `0`. On exit `2` errors, stderr contains only the existing JSON error.
+
+If writing an opted-in telemetry line to stderr fails, the CLI exits with an
+I/O failure (`3` for Codex subcommands, non-zero for `search` and `trace`).
+
+Library callers can obtain the same structs directly via
+`Snapshot::query_with_telemetry`, `codex::import_rollout_with_telemetry`,
+`codex::check_bytes_with_telemetry` and
+`codex::compose_structural_records_with_telemetry`. Every telemetry type
+contains only closed numeric counters (`u8`, `usize`), booleans (`bool`) and
+closed `snake_case` enums: zero freeform strings, zero raw queries or message
+text, zero session, event or user identifiers, zero filesystem paths, zero
+wall-clock timestamps and zero network or file I/O.

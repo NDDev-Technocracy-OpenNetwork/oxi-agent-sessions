@@ -1,5 +1,6 @@
 use oxi_agent_sessions::{
-    Actor, Anchor, Delivery, Error, Event, Kind, Mode, Record, Request, Response, Snapshot, Status,
+    Actor, Anchor, AnchorKind, Delivery, Error, Event, Kind, Mode, QueryGap, QueryTelemetry,
+    Record, Request, Response, SelectionOutcome, Snapshot, Status,
 };
 
 const DAWN: &str = include_str!("../fixtures/dawn.jsonl");
@@ -705,4 +706,325 @@ fn text_trace_scales_across_large_non_isomorphic_snapshot_and_enforces_budgets()
             serde_json::to_vec(&cut.evidence).unwrap().len()
         );
     }
+}
+
+fn assert_reconciled(
+    response: &Response,
+    telemetry: &QueryTelemetry,
+    mode: Mode,
+    anchor: AnchorKind,
+) {
+    assert_eq!(telemetry.schema, 1);
+    assert_eq!(telemetry.mode, mode);
+    assert_eq!(telemetry.anchor_kind, anchor);
+    assert_eq!(telemetry.scanned_rows, response.work.scanned);
+    assert_eq!(telemetry.reads, response.work.reads);
+    assert_eq!(telemetry.evidence_bytes, response.work.evidence_bytes);
+    assert_eq!(telemetry.evidence_count, response.evidence.len());
+    assert_eq!(telemetry.status, response.status);
+    assert_eq!(telemetry.complete, response.complete);
+    let expected_gap = telemetry.gap.map(|g| {
+        serde_json::to_value(g)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    });
+    assert_eq!(expected_gap, response.gap);
+
+    let encoded = serde_json::to_string(telemetry).unwrap();
+    let decoded: QueryTelemetry = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, *telemetry);
+    let mut with_extra: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+    with_extra["extra_field"] = serde_json::json!(1);
+    assert!(serde_json::from_value::<QueryTelemetry>(with_extra).is_err());
+}
+
+#[test]
+fn query_with_telemetry_reconciles_all_outcomes_and_gaps() {
+    // 1. ExactId on Search and Trace (Supported).
+    let dawn = replay(&records(DAWN));
+    for mode in [Mode::Search, Mode::Trace] {
+        let req = Request { mode, ..trace("a") };
+        let plain = dawn.query(&req).unwrap();
+        let (resp, tel) = dawn.query_with_telemetry(&req).unwrap();
+        assert_eq!(resp, plain);
+        assert_reconciled(&resp, &tel, mode, AnchorKind::Id);
+        assert_eq!(tel.selection_outcome, SelectionOutcome::ExactId);
+        assert_eq!(tel.candidates_ranked, 0);
+        assert_eq!(tel.components_considered, 0);
+        assert_eq!(tel.question_components_matched, 0);
+        assert!(!tel.fallback_used);
+        assert_eq!(tel.gap, None);
+    }
+
+    // 2. NoMatch for both ID and Text anchors.
+    for req in [
+        trace("absent"),
+        text_request(Mode::Search, "nonexistent"),
+        text_request(Mode::Trace, "nonexistent"),
+    ] {
+        let mode = req.mode;
+        let anchor_kind = match req.anchor {
+            Anchor::Id(_) => AnchorKind::Id,
+            Anchor::Text(_) => AnchorKind::Text,
+        };
+        let (resp, tel) = dawn.query_with_telemetry(&req).unwrap();
+        assert_eq!(resp, dawn.query(&req).unwrap());
+        assert_reconciled(&resp, &tel, mode, anchor_kind);
+        assert_eq!(tel.selection_outcome, SelectionOutcome::NoMatch);
+        assert_eq!(tel.candidates_ranked, 0);
+        assert_eq!(tel.components_considered, 0);
+        assert_eq!(tel.question_components_matched, 0);
+        assert_eq!(tel.gap, Some(QueryGap::NoMatch));
+        assert!(!tel.fallback_used);
+    }
+
+    // 3. SearchCandidates: literal ranked + punctuation fallback (`fallback_used: true`).
+    let fallback_snap = replay(&[
+        Record::Event {
+            event: Box::new(item("n1", Kind::Note, "Use ochre?")),
+        },
+        Record::Event {
+            event: Box::new(item("n2", Kind::Note, "Cobalt glaze notes")),
+        },
+    ]);
+    let (resp_lit, tel_lit) = fallback_snap
+        .query_with_telemetry(&text_request(Mode::Search, "cobalt"))
+        .unwrap();
+    assert_reconciled(&resp_lit, &tel_lit, Mode::Search, AnchorKind::Text);
+    assert_eq!(
+        tel_lit.selection_outcome,
+        SelectionOutcome::SearchCandidates
+    );
+    assert_eq!(tel_lit.candidates_ranked, 1);
+    assert!(!tel_lit.fallback_used);
+
+    let (resp_fb, tel_fb) = fallback_snap
+        .query_with_telemetry(&text_request(Mode::Search, "ochre"))
+        .unwrap();
+    assert_reconciled(&resp_fb, &tel_fb, Mode::Search, AnchorKind::Text);
+    assert_eq!(tel_fb.selection_outcome, SelectionOutcome::SearchCandidates);
+    assert_eq!(tel_fb.candidates_ranked, 1);
+    assert_eq!(tel_fb.evidence_count, 1);
+    assert!(tel_fb.fallback_used);
+    assert_eq!(tel_fb.gap, None);
+
+    // 4. UniqueQuestion with multi-hit component + non-question distractor + lower question component.
+    let mut win_r = item("a_win", Kind::Reply, "satin finish");
+    win_r.reply_to = Some("q_win".into());
+    let mut low_r = item("a_low", Kind::Reply, "matte clay");
+    low_r.reply_to = Some("q_low".into());
+    let multi = replay(&[
+        Record::Event {
+            event: Box::new(item("n_dist", Kind::Note, "indigo rim satin finish note")),
+        },
+        Record::Event {
+            event: Box::new(item("q_win", Kind::Question, "indigo rim choice")),
+        },
+        Record::Event {
+            event: Box::new(win_r),
+        },
+        direct_owner("a_win", 2),
+        Record::Event {
+            event: Box::new(item("q_low", Kind::Question, "indigo lid")),
+        },
+        Record::Event {
+            event: Box::new(low_r),
+        },
+        direct_owner("a_low", 2),
+    ]);
+    let (resp_uq, tel_uq) = multi
+        .query_with_telemetry(&text_request(Mode::Trace, "indigo rim satin finish"))
+        .unwrap();
+    assert_reconciled(&resp_uq, &tel_uq, Mode::Trace, AnchorKind::Text);
+    assert_eq!(tel_uq.scanned_rows, 5);
+    assert_eq!(tel_uq.candidates_ranked, 4);
+    assert_eq!(tel_uq.components_considered, 3);
+    assert_eq!(tel_uq.question_components_matched, 2);
+    assert_eq!(tel_uq.selection_outcome, SelectionOutcome::UniqueQuestion);
+    assert_eq!(tel_uq.status, Status::Supported);
+    assert_eq!(tel_uq.gap, None);
+    assert!(tel_uq.complete);
+    assert!(!tel_uq.fallback_used);
+
+    // 5. AmbiguousQuestionTie (`AmbiguousMatch`).
+    let tied = replay(&[
+        Record::Event {
+            event: Box::new(item("n1", Kind::Note, "indigo rim summary")),
+        },
+        Record::Event {
+            event: Box::new(item("q1", Kind::Question, "indigo rim bowl")),
+        },
+        Record::Event {
+            event: Box::new(item("q2", Kind::Question, "indigo rim plate")),
+        },
+    ]);
+    let (resp_tie, tel_tie) = tied
+        .query_with_telemetry(&text_request(Mode::Trace, "indigo rim"))
+        .unwrap();
+    assert_reconciled(&resp_tie, &tel_tie, Mode::Trace, AnchorKind::Text);
+    assert_eq!(tel_tie.candidates_ranked, 3);
+    assert_eq!(tel_tie.components_considered, 3);
+    assert_eq!(tel_tie.question_components_matched, 2);
+    assert_eq!(
+        tel_tie.selection_outcome,
+        SelectionOutcome::AmbiguousQuestionTie
+    );
+    assert_eq!(tel_tie.gap, Some(QueryGap::AmbiguousMatch));
+    assert_eq!(
+        (
+            tel_tie.reads,
+            tel_tie.evidence_bytes,
+            tel_tie.evidence_count
+        ),
+        (1, 2, 0)
+    );
+
+    // 6. FallbackNonQuestion (`MissingQuestion`).
+    let notes_only = replay(&[
+        Record::Event {
+            event: Box::new(item("n1", Kind::Note, "indigo rim")),
+        },
+        Record::Event {
+            event: Box::new(item("n2", Kind::Note, "indigo rim")),
+        },
+    ]);
+    let (resp_nq, tel_nq) = notes_only
+        .query_with_telemetry(&text_request(Mode::Trace, "indigo rim"))
+        .unwrap();
+    assert_reconciled(&resp_nq, &tel_nq, Mode::Trace, AnchorKind::Text);
+    assert_eq!(tel_nq.candidates_ranked, 2);
+    assert_eq!(tel_nq.components_considered, 2);
+    assert_eq!(tel_nq.question_components_matched, 0);
+    assert_eq!(
+        tel_nq.selection_outcome,
+        SelectionOutcome::FallbackNonQuestion
+    );
+    assert_eq!(tel_nq.gap, Some(QueryGap::MissingQuestion));
+    assert!(!tel_nq.fallback_used);
+
+    // 7. Remaining QueryGap variants: ReadLimit, ByteLimit, MissingEvidence, AmbiguousQuestion,
+    //    NoDirectReply, InvalidPrecedence.
+    let water = replay(&records(WATER));
+    let (resp_rl, tel_rl) = water
+        .query_with_telemetry(&Request {
+            max_reads: 1,
+            ..trace("q")
+        })
+        .unwrap();
+    assert_reconciled(&resp_rl, &tel_rl, Mode::Trace, AnchorKind::Id);
+    assert_eq!(tel_rl.gap, Some(QueryGap::ReadLimit));
+
+    let (resp_bl, tel_bl) = water
+        .query_with_telemetry(&Request {
+            max_bytes: 2,
+            ..trace("q")
+        })
+        .unwrap();
+    assert_reconciled(&resp_bl, &tel_bl, Mode::Trace, AnchorKind::Id);
+    assert_eq!(tel_bl.gap, Some(QueryGap::ByteLimit));
+
+    let mut missing_ev = replay(&records(WATER));
+    missing_ev.apply(&[withdraw("b")]).unwrap();
+    let (resp_me, tel_me) = missing_ev.query_with_telemetry(&trace("a")).unwrap();
+    assert_reconciled(&resp_me, &tel_me, Mode::Trace, AnchorKind::Id);
+    assert_eq!(tel_me.gap, Some(QueryGap::MissingEvidence));
+
+    let mut q2 = item("q2", Kind::Question, "Second question");
+    q2.cites = vec!["q1".into()];
+    let amb_q = replay(&[
+        Record::Event {
+            event: Box::new(item("q1", Kind::Question, "First question")),
+        },
+        Record::Event {
+            event: Box::new(q2),
+        },
+    ]);
+    let (resp_aq, tel_aq) = amb_q.query_with_telemetry(&trace("q1")).unwrap();
+    assert_reconciled(&resp_aq, &tel_aq, Mode::Trace, AnchorKind::Id);
+    assert_eq!(tel_aq.gap, Some(QueryGap::AmbiguousQuestion));
+
+    let no_reply = replay(&[Record::Event {
+        event: Box::new(item("q1", Kind::Question, "Unanswered?")),
+    }]);
+    let (resp_nr, tel_nr) = no_reply.query_with_telemetry(&trace("q1")).unwrap();
+    assert_reconciled(&resp_nr, &tel_nr, Mode::Trace, AnchorKind::Id);
+    assert_eq!(tel_nr.gap, Some(QueryGap::NoDirectReply));
+
+    let mut bad_replace = item("r1", Kind::Reply, "Switch");
+    bad_replace.reply_to = Some("q1".into());
+    bad_replace.supersedes = Some("n1".into());
+    let inv_prec = replay(&[
+        Record::Event {
+            event: Box::new(item("q1", Kind::Question, "Which finish?")),
+        },
+        Record::Event {
+            event: Box::new(item("n1", Kind::Note, "Not a reply")),
+        },
+        Record::Event {
+            event: Box::new(bad_replace),
+        },
+        direct_owner("r1", 2),
+    ]);
+    let (resp_ip, tel_ip) = inv_prec.query_with_telemetry(&trace("q1")).unwrap();
+    assert_reconciled(&resp_ip, &tel_ip, Mode::Trace, AnchorKind::Id);
+    assert_eq!(tel_ip.gap, Some(QueryGap::InvalidPrecedence));
+
+    // 8. Errors match Snapshot::query.
+    let mut stale = trace("a");
+    stale.expected_generation = Some("0".repeat(64));
+    assert_eq!(
+        dawn.query_with_telemetry(&stale),
+        Err(Error::StaleGeneration)
+    );
+    let invalid = Request {
+        max_reads: 0,
+        ..trace("a")
+    };
+    assert_eq!(
+        dawn.query_with_telemetry(&invalid),
+        Err(Error::InvalidQuery)
+    );
+}
+
+#[test]
+fn blocked_node_followed_by_budget_stop_keeps_response_and_telemetry_gap_reconciled() {
+    let mut snapshot = replay(&records(WATER));
+    snapshot.apply(&[withdraw("b")]).unwrap();
+
+    // Baseline: full traversal sees blocked node `a` then `q`, reporting MissingEvidence.
+    let (full_resp, full_tel) = snapshot.query_with_telemetry(&trace("a")).unwrap();
+    assert_reconciled(&full_resp, &full_tel, Mode::Trace, AnchorKind::Id);
+    assert_eq!(full_resp.evidence.len(), 2);
+    assert_eq!(full_resp.gap.as_deref(), Some("missing_evidence"));
+    assert_eq!(full_tel.gap, Some(QueryGap::MissingEvidence));
+
+    // ReadLimit after seeing blocked node `a` overwrites MissingEvidence in both Response and QueryTelemetry.
+    let (rl_resp, rl_tel) = snapshot
+        .query_with_telemetry(&Request {
+            max_reads: 2,
+            ..trace("a")
+        })
+        .unwrap();
+    assert_reconciled(&rl_resp, &rl_tel, Mode::Trace, AnchorKind::Id);
+    assert_eq!(rl_resp.evidence.len(), 1);
+    assert_eq!(rl_resp.evidence[0].event.id, "a");
+    assert_eq!(rl_resp.gap.as_deref(), Some("read_limit"));
+    assert_eq!(rl_tel.gap, Some(QueryGap::ReadLimit));
+
+    // ByteLimit after seeing blocked node `a` overwrites MissingEvidence in both Response and QueryTelemetry.
+    let only_a_bytes = serde_json::to_vec(&full_resp.evidence[..1]).unwrap().len();
+    let (bl_resp, bl_tel) = snapshot
+        .query_with_telemetry(&Request {
+            max_bytes: only_a_bytes,
+            ..trace("a")
+        })
+        .unwrap();
+    assert_reconciled(&bl_resp, &bl_tel, Mode::Trace, AnchorKind::Id);
+    assert_eq!(bl_resp.evidence.len(), 1);
+    assert_eq!(bl_resp.evidence[0].event.id, "a");
+    assert_eq!(bl_resp.work.reads, 3);
+    assert_eq!(bl_resp.gap.as_deref(), Some("byte_limit"));
+    assert_eq!(bl_tel.gap, Some(QueryGap::ByteLimit));
 }
