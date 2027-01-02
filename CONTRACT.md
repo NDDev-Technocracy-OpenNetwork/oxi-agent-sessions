@@ -78,3 +78,41 @@ reports `invalid_options`, `invalid_input` or `limit` with empty stdout.
 Exit 3 reports `io`. Errors use a schema-1 JSON object on stderr. Discard
 partial output on write failure. Neither a digest nor a display role
 establishes authority, origin or permission.
+
+Pass `--profile unified` to `import-codex` (or `RolloutProfile::Unified` to
+`codex::import_rollout_with_profile` and `codex::check_bytes_with_profile`,
+or `"profile": "unified"` in the `verify-codex` and `bind-codex` headers) to
+opt into the shared rollout parser while keeping `strict` as the default.
+Under `unified`, every JSON object at every nesting level rejects duplicate
+keys (including escaped keys). Line 1 `session_meta` requires lowercase
+UUID `id` equal to `session_id`, an absolute `cwd` starting with `/`, an
+optional `ordinal` equal to `0`, and a valid 20- or 24-character UTC
+`timestamp`; extra metadata keys are permitted and `payload.timestamp`, if
+present, must be a valid UTC timestamp. Body lines enforce the same
+`ordinal` presence and sequential numbering (`index`), skip `turn_context`,
+`event_msg`, `response_item` payloads of type `function_call`,
+`function_call_output` or `reasoning`, and `developer` messages, and fail
+closed on any other type or role. Accepted `user` and `assistant` messages
+allow multi-part `content` arrays (joined with LF) and optional unique `id`
+(explicit null invalid; 1 to 94 identifier characters for import, 1 to 128
+for verification, with `l:<revision>:<line>` locating id-less messages in
+unified byte verification). Single-file limits (1 MiB, 65536 bytes per line,
+2048 lines, and 8192 bytes of decoded text for import) and framing rules are
+unchanged; multi-part byte spans crossing a part boundary or escape fail as
+`not_literal`.
+
+`bind-codex` (and `codex::compose_structural_records`) attaches explicit
+intra-rollout structural links (`kind`, `reply_to_line`, `cites_lines`,
+`corrects_line`, `supersedes_line`) without adding authority. Stdin begins
+with one schema-1 JSON header (at most 16 KiB excluding LF, no CR, no
+duplicate keys, no unknown fields, optional `"profile"` rejecting explicit
+null) followed by the unmodified rollout bytes; extra CLI arguments are
+rejected. The caller must match `file_sha256` and each linked line's decoded
+`content_sha256`; duplicate link lines, duplicate `cites_lines`, self-links,
+non-message or skipped targets, and more than 16 cites fail closed. This
+seam is strictly structural: it rejects `witness`, `actor`, `delivery` and
+`witnessed_at` fields and emits only `Record::Event` lines with zero
+`Record::Witness` generation. Every emitted event remains explicitly
+unwitnessed and untrusted (`actor: unknown`, `delivery: unknown`,
+`witnessed_at: null`) until an independent authorized external witness
+stream separately supplies `Record::Witness` records to `Snapshot::apply`.

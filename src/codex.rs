@@ -4,14 +4,26 @@
 //! neither identity nor authorization, access, freshness or decision authority.
 
 use crate::digest;
-use serde::de::{DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::marker::PhantomData;
 
 mod import;
-pub use import::{ImportError, ImportOptions, Imported, Location, import_rollout};
+pub use import::{
+    ImportError, ImportOptions, Imported, Location, StructuralLink, compose_structural_records,
+    import_rollout, import_rollout_with_profile,
+};
+
+/// Rollout format profile for Codex import and byte verification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutProfile {
+    #[default]
+    Strict,
+    Unified,
+}
 
 /// Maximum size of one source file, including every line feed.
 pub const MAX_FILE_BYTES: usize = 1_048_576;
@@ -102,11 +114,293 @@ fn uuid(value: &str) -> bool {
         })
 }
 
+fn lowercase_uuid(value: &str) -> bool {
+    uuid(value) && !value.bytes().any(|b| b.is_ascii_uppercase())
+}
+
 fn sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+enum StrictJson {
+    Null,
+    Bool,
+    Uint(u64),
+    OtherNumber,
+    String(String),
+    Array(Vec<StrictJson>),
+    Object(BTreeMap<String, StrictJson>),
+}
+
+impl<'de> Deserialize<'de> for StrictJson {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        struct StrictVisitor;
+
+        impl<'de> Visitor<'de> for StrictVisitor {
+            type Value = StrictJson;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value without duplicate object keys")
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<StrictJson, E> {
+                Ok(StrictJson::Null)
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<StrictJson, E> {
+                Ok(StrictJson::Bool)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<StrictJson, E> {
+                Ok(StrictJson::OtherNumber)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<StrictJson, E> {
+                Ok(StrictJson::Uint(value))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<StrictJson, E> {
+                Ok(StrictJson::OtherNumber)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<StrictJson, E> {
+                Ok(StrictJson::String(value.to_owned()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<StrictJson, E> {
+                Ok(StrictJson::String(value))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<StrictJson, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<StrictJson>()? {
+                    items.push(item);
+                }
+                Ok(StrictJson::Array(items))
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<StrictJson, M::Error> {
+                let mut entries = BTreeMap::new();
+                while let Some((key, value)) = map.next_entry::<String, StrictJson>()? {
+                    if entries.insert(key, value).is_some() {
+                        return Err(serde::de::Error::custom("duplicate key"));
+                    }
+                }
+                Ok(StrictJson::Object(entries))
+            }
+        }
+
+        input.deserialize_any(StrictVisitor)
+    }
+}
+
+enum UnifiedError {
+    Limit,
+    Malformed,
+}
+
+struct UnifiedRules {
+    max_id_len: usize,
+    max_text_bytes: Option<usize>,
+    reject_blank_text: bool,
+}
+
+struct UnifiedMessage<'a> {
+    line: usize,
+    line_start: usize,
+    line_raw: &'a str,
+    timestamp: String,
+    id: Option<String>,
+    role: String,
+    parts: Vec<String>,
+    text: String,
+}
+
+struct UnifiedRollout<'a> {
+    session_id: String,
+    messages: Vec<UnifiedMessage<'a>>,
+}
+
+fn take_string(map: &mut BTreeMap<String, StrictJson>, key: &str) -> Result<String, UnifiedError> {
+    match map.remove(key) {
+        Some(StrictJson::String(value)) => Ok(value),
+        _ => Err(UnifiedError::Malformed),
+    }
+}
+
+fn take_object(
+    map: &mut BTreeMap<String, StrictJson>,
+    key: &str,
+) -> Result<BTreeMap<String, StrictJson>, UnifiedError> {
+    match map.remove(key) {
+        Some(StrictJson::Object(value)) => Ok(value),
+        _ => Err(UnifiedError::Malformed),
+    }
+}
+
+fn parse_unified_rollout(
+    bytes: &[u8],
+    rules: UnifiedRules,
+) -> Result<UnifiedRollout<'_>, UnifiedError> {
+    if bytes.len() > MAX_FILE_BYTES
+        || bytes
+            .split_inclusive(|&b| b == b'\n')
+            .enumerate()
+            .any(|(index, line)| index >= MAX_LINES || line.len() > MAX_LINE_BYTES)
+    {
+        return Err(UnifiedError::Limit);
+    }
+    let file = std::str::from_utf8(bytes).map_err(|_| UnifiedError::Malformed)?;
+    if !file.ends_with('\n') || file.contains('\r') {
+        return Err(UnifiedError::Malformed);
+    }
+
+    let mut session_id = None;
+    let mut has_ordinal = false;
+    let mut seen_ids = BTreeSet::new();
+    let mut messages = Vec::new();
+    let mut line_start = 0;
+
+    for (index, raw_line) in file.split_inclusive('\n').enumerate() {
+        let StrictJson::Object(mut row) =
+            serde_json::from_str::<StrictJson>(raw_line).map_err(|_| UnifiedError::Malformed)?
+        else {
+            return Err(UnifiedError::Malformed);
+        };
+        let row_ts = take_string(&mut row, "timestamp")?;
+        if !timestamp(&row_ts) {
+            return Err(UnifiedError::Malformed);
+        }
+        let row_type = take_string(&mut row, "type")?;
+        let mut payload = take_object(&mut row, "payload")?;
+
+        if index == 0 {
+            if let Some(ordinal) = row.remove("ordinal") {
+                if !matches!(ordinal, StrictJson::Uint(0)) {
+                    return Err(UnifiedError::Malformed);
+                }
+                has_ordinal = true;
+            }
+            if !row.is_empty() || row_type != "session_meta" {
+                return Err(UnifiedError::Malformed);
+            }
+            let id = take_string(&mut payload, "id")?;
+            let sid = take_string(&mut payload, "session_id")?;
+            let cwd = take_string(&mut payload, "cwd")?;
+            if !lowercase_uuid(&id) || id != sid || !cwd.starts_with('/') {
+                return Err(UnifiedError::Malformed);
+            }
+            if let Some(payload_ts) = payload.get("timestamp") {
+                match payload_ts {
+                    StrictJson::String(ts) if timestamp(ts) => {}
+                    _ => return Err(UnifiedError::Malformed),
+                }
+            }
+            session_id = Some(id);
+        } else {
+            if has_ordinal
+                && !matches!(row.remove("ordinal"), Some(StrictJson::Uint(n)) if n == index as u64)
+            {
+                return Err(UnifiedError::Malformed);
+            }
+            if !row.is_empty() {
+                return Err(UnifiedError::Malformed);
+            }
+            match row_type.as_str() {
+                "turn_context" | "event_msg" => {}
+                "response_item" => {
+                    let payload_type = take_string(&mut payload, "type")?;
+                    match payload_type.as_str() {
+                        "function_call" | "function_call_output" | "reasoning" => {}
+                        "message" => {
+                            let role = take_string(&mut payload, "role")?;
+                            match role.as_str() {
+                                "developer" => {}
+                                "user" | "assistant" => {
+                                    let id = match payload.remove("id") {
+                                        None => None,
+                                        Some(StrictJson::String(id))
+                                            if id.len() <= rules.max_id_len && identifier(&id) =>
+                                        {
+                                            if !seen_ids.insert(id.clone()) {
+                                                return Err(UnifiedError::Malformed);
+                                            }
+                                            Some(id)
+                                        }
+                                        Some(_) => return Err(UnifiedError::Malformed),
+                                    };
+                                    let Some(StrictJson::Array(raw_parts)) =
+                                        payload.remove("content")
+                                    else {
+                                        return Err(UnifiedError::Malformed);
+                                    };
+                                    if raw_parts.is_empty() || !payload.is_empty() {
+                                        return Err(UnifiedError::Malformed);
+                                    }
+                                    let expected_part = if role == "user" {
+                                        "input_text"
+                                    } else {
+                                        "output_text"
+                                    };
+                                    let mut parts = Vec::with_capacity(raw_parts.len());
+                                    for item in raw_parts {
+                                        let StrictJson::Object(mut part) = item else {
+                                            return Err(UnifiedError::Malformed);
+                                        };
+                                        let part_type = take_string(&mut part, "type")?;
+                                        let part_text = take_string(&mut part, "text")?;
+                                        if part_type != expected_part || !part.is_empty() {
+                                            return Err(UnifiedError::Malformed);
+                                        }
+                                        parts.push(part_text);
+                                    }
+                                    let text = if parts.len() == 1 {
+                                        parts[0].clone()
+                                    } else {
+                                        parts.join("\n")
+                                    };
+                                    if rules.max_text_bytes.is_some_and(|max| text.len() > max) {
+                                        return Err(UnifiedError::Limit);
+                                    }
+                                    let empty = if rules.reject_blank_text {
+                                        text.trim().is_empty()
+                                    } else {
+                                        text.is_empty()
+                                    };
+                                    if empty {
+                                        return Err(UnifiedError::Malformed);
+                                    }
+                                    messages.push(UnifiedMessage {
+                                        line: index + 1,
+                                        line_start,
+                                        line_raw: raw_line,
+                                        timestamp: row_ts,
+                                        id,
+                                        role,
+                                        parts,
+                                        text,
+                                    });
+                                }
+                                _ => return Err(UnifiedError::Malformed),
+                            }
+                        }
+                        _ => return Err(UnifiedError::Malformed),
+                    }
+                }
+                _ => return Err(UnifiedError::Malformed),
+            }
+        }
+        line_start += raw_line.len();
+    }
+
+    let session_id = session_id.ok_or(UnifiedError::Malformed)?;
+    Ok(UnifiedRollout {
+        session_id,
+        messages,
+    })
 }
 
 // A derived struct can also deserialize from a sequence. Enter through a map
@@ -251,10 +545,11 @@ fn payload<P: DeserializeOwned>(line: &str, expected: &str) -> Result<P, Gap> {
 struct Target<'a> {
     line_start: usize,
     line: &'a str,
+    parts: Vec<String>,
     text: String,
 }
 
-fn find_target<'a>(binding: &Binding, bytes: &'a [u8]) -> Result<Target<'a>, Gap> {
+fn find_target_strict<'a>(binding: &Binding, bytes: &'a [u8]) -> Result<Target<'a>, Gap> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(Gap::Limit);
     }
@@ -297,6 +592,7 @@ fn find_target<'a>(binding: &Binding, bytes: &'a [u8]) -> Result<Target<'a>, Gap
                 target = Some(Target {
                     line_start,
                     line,
+                    parts: vec![part.text.clone()],
                     text: part.text,
                 });
             }
@@ -312,9 +608,46 @@ fn find_target<'a>(binding: &Binding, bytes: &'a [u8]) -> Result<Target<'a>, Gap
     target.ok_or(Gap::Mismatch)
 }
 
-// The validated message has exactly one key named "text". Walk whole JSON
-// strings so escaped keys work and quoted material inside values cannot match.
-fn text_start(line: &[u8]) -> Result<usize, Gap> {
+fn find_target_unified<'a>(binding: &Binding, bytes: &'a [u8]) -> Result<Target<'a>, Gap> {
+    let rollout = parse_unified_rollout(
+        bytes,
+        UnifiedRules {
+            max_id_len: 128,
+            max_text_bytes: None,
+            reject_blank_text: false,
+        },
+    )
+    .map_err(|err| match err {
+        UnifiedError::Limit => Gap::Limit,
+        UnifiedError::Malformed => Gap::Malformed,
+    })?;
+    if rollout.session_id != binding.session {
+        return Err(Gap::Mismatch);
+    }
+    for message in rollout.messages {
+        if message.line == binding.line && message.role == binding.role {
+            let id_matches = match &message.id {
+                Some(id) => id == &binding.message,
+                None => binding.message == format!("l:{}:{}", binding.revision, message.line),
+            };
+            if id_matches {
+                return Ok(Target {
+                    line_start: message.line_start,
+                    line: message.line_raw,
+                    parts: message.parts,
+                    text: message.text,
+                });
+            }
+        }
+    }
+    Err(Gap::Mismatch)
+}
+
+// Each validated message part has exactly one key named "text", and no outer
+// object carries that key. Walk whole JSON strings so escaped keys work and
+// quoted material inside values cannot match.
+fn text_starts(line: &[u8]) -> Result<Vec<usize>, Gap> {
+    let mut starts = Vec::new();
     let mut rest = line;
     while let Some(pos) = rest.iter().position(|&b| b == b'"') {
         let mut tokens = serde_json::Deserializer::from_slice(&rest[pos..]).into_iter::<String>();
@@ -326,24 +659,45 @@ fn text_start(line: &[u8]) -> Result<usize, Gap> {
         if token == "text"
             && let Some(value) = rest.strip_prefix(b":")
         {
-            let body = value
-                .trim_ascii_start()
-                .strip_prefix(b"\"")
-                .ok_or(Gap::Malformed)?;
-            return Ok(line.len() - body.len());
+            let after_colon = value.trim_ascii_start();
+            let body = after_colon.strip_prefix(b"\"").ok_or(Gap::Malformed)?;
+            starts.push(line.len() - body.len());
+            let mut vals = serde_json::Deserializer::from_slice(after_colon).into_iter::<String>();
+            let _ = vals
+                .next()
+                .ok_or(Gap::Malformed)?
+                .map_err(|_| Gap::Malformed)?;
+            rest = &after_colon[vals.byte_offset()..];
         }
     }
-    Err(Gap::Malformed)
+    Ok(starts)
 }
 
 impl Target<'_> {
-    fn literal_range(&self, start: usize, selected: &str) -> Result<[usize; 2], Gap> {
+    fn literal_range(&self, start: usize, end: usize, selected: &str) -> Result<[usize; 2], Gap> {
+        let mut offset = 0usize;
+        let mut chosen = None;
+        for (idx, part) in self.parts.iter().enumerate() {
+            let part_end = offset + part.len();
+            if start >= offset && end <= part_end {
+                chosen = Some((idx, start - offset, part.as_str()));
+                break;
+            }
+            offset = part_end + 1;
+        }
+        let Some((part_idx, rel_start, part_text)) = chosen else {
+            return Err(Gap::NotLiteral);
+        };
+        let starts = text_starts(self.line.as_bytes())?;
+        if starts.len() != self.parts.len() {
+            return Err(Gap::Malformed);
+        }
         let line = self.line.as_bytes();
-        let mut raw = &line[text_start(line)?..];
+        let mut raw = &line[starts[part_idx]..];
         // Walk the decoded prefix in lockstep with the original spelling.
         // A supplementary scalar occupies two escaped UTF-16 units or four
         // literal UTF-8 bytes. Serde already validated every escape.
-        for ch in self.text[..start].chars() {
+        for ch in part_text[..rel_start].chars() {
             let width = match raw {
                 [b'\\', b'u', ..] => 6 * ch.len_utf16(),
                 [b'\\', ..] => 2,
@@ -359,11 +713,25 @@ impl Target<'_> {
     }
 }
 
-/// Check exactly one supplied candidate against a trusted external reference.
+/// Check exactly one supplied candidate against a trusted external reference
+/// using the strict profile.
 ///
 /// Candidate count is checked before matching any metadata. All records must
 /// conform, including those after the target. Only literal spans yield offsets.
 pub fn check_bytes(binding: &Binding, candidates: &[Candidate<'_>]) -> Result<Offsets, Gap> {
+    check_bytes_with_profile(binding, candidates, RolloutProfile::Strict)
+}
+
+/// Check exactly one supplied candidate against a trusted external reference
+/// using the selected rollout profile.
+///
+/// Candidate count is checked before matching any metadata. All records must
+/// conform, including those after the target. Only literal spans yield offsets.
+pub fn check_bytes_with_profile(
+    binding: &Binding,
+    candidates: &[Candidate<'_>],
+    profile: RolloutProfile,
+) -> Result<Offsets, Gap> {
     let candidate = match candidates {
         [] => return Err(Gap::Missing),
         [one] => one,
@@ -373,7 +741,10 @@ pub fn check_bytes(binding: &Binding, candidates: &[Candidate<'_>]) -> Result<Of
     if candidate.origin != binding.origin || candidate.revision != binding.revision {
         return Err(Gap::Mismatch);
     }
-    let target = find_target(binding, candidate.bytes)?;
+    let target = match profile {
+        RolloutProfile::Strict => find_target_strict(binding, candidate.bytes)?,
+        RolloutProfile::Unified => find_target_unified(binding, candidate.bytes)?,
+    };
     let selected = target
         .text
         .get(binding.start..binding.end)
@@ -387,6 +758,6 @@ pub fn check_bytes(binding: &Binding, candidates: &[Candidate<'_>]) -> Result<Of
     Ok(Offsets {
         line: binding.line,
         decoded: [binding.start, binding.end],
-        raw: target.literal_range(binding.start, selected)?,
+        raw: target.literal_range(binding.start, binding.end, selected)?,
     })
 }

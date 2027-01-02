@@ -440,3 +440,823 @@ fn byte_and_line_limits_include_the_header_and_each_lf() {
         reject(input, Limit);
     }
 }
+
+mod unified_and_bind_tests {
+    use super::*;
+    use oxi_agent_sessions::codex::{
+        MAX_FILE_BYTES, RolloutProfile, StructuralLink, compose_structural_records,
+        import_rollout_with_profile,
+    };
+    use oxi_agent_sessions::{Anchor, Mode, Request};
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    const IMPORT_UNIFIED: &[&str] = &[
+        "import-codex",
+        "--origin",
+        "Bay-7",
+        "--revision",
+        "23",
+        "--project",
+        "harbor",
+        "--scope",
+        "pier",
+        "--tick",
+        "42",
+        "--profile",
+        "unified",
+    ];
+    const BIND: &[&str] = &["bind-codex"];
+
+    const S1_HEADER: &str = r#"{"timestamp":"2025-04-01T09:30:00Z","type":"session_meta","payload":{"id":"d2b4147e-4aef-4359-8fff-21dd3e95ded2","session_id":"d2b4147e-4aef-4359-8fff-21dd3e95ded2","cwd":"/gallery"}}"#;
+    const S1_USER: &str = r#"{"timestamp":"2025-04-01T09:30:01Z","type":"response_item","payload":{"type":"message","id":"exhibit-7","role":"user","content":[{"type":"input_text","text":"Move the sundial."}]}}"#;
+
+    const S3_HEADER: &str = concat!(
+        r#"{"timestamp":"2026-06-15T10:00:00Z","type":"session_meta","payload":{"#,
+        r#""id":"9a3f7c12-5b84-4e61-a210-1c8e4d7b2f90","session_id":"9a3f7c12-5b84-4e61-a210-1c8e4d7b2f90","#,
+        r#""timestamp":"2026-06-15T09:59:58.250Z","cwd":"/studio/kiln","originator":"cli","#,
+        r#""git_branch":"main","git":{"commit":"abcdef0","dirty":false}}}"#,
+    );
+    const S3_TURN: &str = r#"{"timestamp":"2026-06-15T10:00:01Z","type":"turn_context","payload":{"cwd":"/studio/kiln","approval_policy":"never"}}"#;
+    const S3_DEV: &str = r#"{"timestamp":"2026-06-15T10:00:02.100Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"Developer setup prompt."}]}}"#;
+    const S3_Q: &str = concat!(
+        r#"{"timestamp":"2026-06-15T10:00:03.500Z","type":"response_item","payload":{"#,
+        r#""type":"message","id":"q-1","role":"user","content":["#,
+        r#"{"type":"input_text","text":"Which glaze finish should we fire?"},"#,
+        r#"{"type":"input_text","text":"Need kiln choice today."}]}}"#,
+    );
+    const S3_REASONING: &str = r#"{"timestamp":"2026-06-15T10:00:04Z","type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"comparing glazes"}]}}"#;
+    const S3_CALL: &str = r#"{"timestamp":"2026-06-15T10:00:05Z","type":"response_item","payload":{"type":"function_call","name":"lookup","arguments":"{}","call_id":"call_1"}}"#;
+    const S3_CALL_OUT: &str = r#"{"timestamp":"2026-06-15T10:00:06Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"cobalt, ochre"}}"#;
+    const S3_R1: &str = r#"{"timestamp":"2026-06-15T10:00:07Z","type":"response_item","payload":{"type":"message","id":"r-1","role":"user","content":[{"type":"input_text","text":"Use matte cobalt."}]}}"#;
+    const S3_EVENT: &str = r#"{"timestamp":"2026-06-15T10:00:08.001Z","type":"event_msg","payload":{"type":"token_count","total":99}}"#;
+    const S3_R2: &str = r#"{"timestamp":"2026-06-15T10:00:09.250Z","type":"response_item","payload":{"type":"message","id":"r-2","role":"user","content":[{"type":"input_text","text":"Switch to satin ochre instead."}]}}"#;
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(64);
+        for b in Sha256::digest(bytes) {
+            write!(out, "{b:02x}").unwrap();
+        }
+        out
+    }
+
+    fn s3_rollout() -> String {
+        format!(
+            "{S3_HEADER}\n{S3_TURN}\n{S3_DEV}\n{S3_Q}\n{S3_REASONING}\n{S3_CALL}\n{S3_CALL_OUT}\n{S3_R1}\n{S3_EVENT}\n{S3_R2}\n"
+        )
+    }
+
+    fn import_unified(input: impl AsRef<[u8]>) -> Result<Imported, ImportError> {
+        import_rollout_with_profile(input.as_ref(), &options(), RolloutProfile::Unified)
+    }
+
+    #[track_caller]
+    fn reject_unified(input: impl AsRef<[u8]>, error: ImportError) {
+        let bytes = input.as_ref();
+        assert_eq!(import_unified(bytes), Err(error));
+        let name = match error {
+            InvalidInput => "invalid_input",
+            InvalidOptions => "invalid_options",
+            Limit => "limit",
+        };
+        failure(run(IMPORT_UNIFIED, bytes), 2, name);
+    }
+
+    #[test]
+    fn unified_import_accepts_s1_s2_and_s3_while_strict_remains_default() {
+        // S1: rejected by strict default, accepted by --profile unified.
+        let s1 = format!("{S1_HEADER}\n{S1_USER}\n");
+        reject(&s1, InvalidInput);
+        let imported_s1 = import_unified(&s1).unwrap();
+        assert_eq!(imported_s1.records.len(), 1);
+        assert_eq!(imported_s1.locations[0].line, 2);
+        assert_eq!(
+            success(IMPORT_UNIFIED, s1.as_bytes()),
+            jsonl(&imported_s1.records)
+        );
+
+        // S2: accepted by both strict (default and explicit --profile strict) and unified.
+        let s2 = rollout();
+        let strict_res = import(&s2).unwrap();
+        let unified_res = import_unified(&s2).unwrap();
+        assert_eq!(strict_res, unified_res);
+        let mut import_strict = IMPORT.to_vec();
+        import_strict.extend(["--profile", "strict"]);
+        assert_eq!(
+            success(&import_strict, s2.as_bytes()),
+            jsonl(&strict_res.records)
+        );
+        assert_eq!(
+            success(IMPORT_UNIFIED, s2.as_bytes()),
+            jsonl(&unified_res.records)
+        );
+
+        // S3: rejected by strict, accepted by unified; skips non-message rows, joins multi-part with LF.
+        let s3 = s3_rollout();
+        reject(&s3, InvalidInput);
+        let imported_s3 = import_unified(&s3).unwrap();
+        assert_eq!(imported_s3.records.len(), 3);
+        assert_eq!(
+            imported_s3
+                .locations
+                .iter()
+                .map(|l| l.line)
+                .collect::<Vec<_>>(),
+            vec![4, 8, 10]
+        );
+        let Record::Event { event } = &imported_s3.records[0] else {
+            panic!("expected event");
+        };
+        assert_eq!(
+            event.text,
+            "Which glaze finish should we fire?\nNeed kiln choice today."
+        );
+        assert_eq!(event.kind, Kind::Note);
+        assert_eq!(event.reply_to, None);
+        assert_eq!(
+            success(IMPORT_UNIFIED, s3.as_bytes()),
+            jsonl(&imported_s3.records)
+        );
+
+        // Invalid --profile value fails closed as invalid_options.
+        let mut bad_args = IMPORT.to_vec();
+        bad_args.extend(["--profile", "unknown"]);
+        failure(run(&bad_args, s2.as_bytes()), 2, "invalid_options");
+    }
+
+    #[test]
+    fn unified_enforces_exact_s4_limits_for_lines_file_line_and_text() {
+        // 2048 lines OK (including skipped rows), 2049 lines Limit.
+        let mut lines_2048 = format!("{S3_HEADER}\n{S3_TURN}\n{S3_DEV}\n{S3_Q}\n");
+        for _ in 4..2048 {
+            lines_2048.push_str(S3_EVENT);
+            lines_2048.push('\n');
+        }
+        assert_eq!(lines_2048.lines().count(), 2048);
+        let ok_2048 = import_unified(&lines_2048).unwrap();
+        assert_eq!(ok_2048.records.len(), 1);
+        assert_eq!(
+            success(IMPORT_UNIFIED, lines_2048.as_bytes()),
+            jsonl(&ok_2048.records)
+        );
+        let lines_2049 = format!("{lines_2048}{S3_EVENT}\n");
+        assert_eq!(lines_2049.lines().count(), 2049);
+        reject_unified(lines_2049, Limit);
+
+        // 65536 B line OK / 65537 B line Limit.
+        let pad_line = |row: &str, width: usize| -> String {
+            let mut s = row.to_owned();
+            let pad = width - row.len() - 1;
+            s.extend(std::iter::repeat_n(' ', pad));
+            s.push('\n');
+            assert_eq!(s.len(), width);
+            s
+        };
+        let line_65536 = format!("{S3_HEADER}\n{}", pad_line(S3_R1, 65_536));
+        assert!(import_unified(&line_65536).is_ok());
+        let line_65537 = format!("{S3_HEADER}\n{}", pad_line(S3_R1, 65_537));
+        reject_unified(line_65537, Limit);
+
+        // 1_048_576 B file OK / 1_048_577 B file Limit.
+        let mut file_1m = pad_line(S3_HEADER, 32_768);
+        file_1m.push_str(&pad_line(S3_R1, 32_768));
+        for _ in 2..32 {
+            file_1m.push_str(&pad_line(S3_EVENT, 32_768));
+        }
+        assert_eq!(file_1m.len(), MAX_FILE_BYTES);
+        assert!(import_unified(&file_1m).is_ok());
+        let mut file_over = file_1m;
+        file_over.insert(file_over.len() - 1, ' ');
+        assert_eq!(file_over.len(), MAX_FILE_BYTES + 1);
+        reject_unified(file_over, Limit);
+
+        // 8192 B text OK / 8193 B text Limit (single-part and multi-part joined with '\n').
+        let text_8192 = "a".repeat(8192);
+        let single_ok = format!(
+            "{S3_HEADER}\n{}\n",
+            S3_R1.replace("Use matte cobalt.", &text_8192)
+        );
+        assert!(import_unified(&single_ok).is_ok());
+        let single_over = format!(
+            "{S3_HEADER}\n{}\n",
+            S3_R1.replace("Use matte cobalt.", &format!("{text_8192}x"))
+        );
+        reject_unified(single_over, Limit);
+
+        let p1 = "a".repeat(4096);
+        let p2_ok = "b".repeat(4095); // 4096 + 1 ('\n') + 4095 == 8192
+        let multi_ok = format!(
+            "{S3_HEADER}\n{}\n",
+            S3_Q.replace("Which glaze finish should we fire?", &p1)
+                .replace("Need kiln choice today.", &p2_ok)
+        );
+        assert!(import_unified(&multi_ok).is_ok());
+        let p2_over = "b".repeat(4096); // 4096 + 1 + 4096 == 8193
+        let multi_over = format!(
+            "{S3_HEADER}\n{}\n",
+            S3_Q.replace("Which glaze finish should we fire?", &p1)
+                .replace("Need kiln choice today.", &p2_over)
+        );
+        reject_unified(multi_over, Limit);
+    }
+
+    #[test]
+    fn unified_rejects_s5_tamper_negatives_atomically_with_empty_stdout() {
+        let s3 = s3_rollout();
+        // Framing & UTF-8 negatives.
+        reject_unified("", InvalidInput);
+        reject_unified(s3.trim_end(), InvalidInput);
+        reject_unified(s3.replace('\n', "\r\n"), InvalidInput);
+        reject_unified(format!("{s3}\n"), InvalidInput);
+        let mut bad_utf8 = s3.clone().into_bytes();
+        let idx = bad_utf8.len() - 12;
+        bad_utf8[idx] = 0xff;
+        reject_unified(bad_utf8, InvalidInput);
+
+        // Only skipped rows (zero user/assistant messages) must fail closed.
+        let skipped_only =
+            format!("{S3_HEADER}\n{S3_TURN}\n{S3_DEV}\n{S3_REASONING}\n{S3_EVENT}\n");
+        reject_unified(skipped_only, InvalidInput);
+
+        // Duplicate keys in extra header & skipped rows, bad dates, mismatched session_id, unknown types/roles.
+        for (before, after) in [
+            (
+                r#""git_branch":"main""#,
+                r#""git_branch":"main","git_branch":"dev""#,
+            ),
+            (r#""dirty":false"#, r#""dirty":false,"d\u0069rty":true"#),
+            (
+                r#""approval_policy":"never""#,
+                r#""approval_policy":"never","approval_policy":"always""#,
+            ),
+            (r#""total":99"#, r#""total":99,"t\u006ftal":100"#),
+            (
+                r#""call_id":"call_1""#,
+                r#""call_id":"call_1","call_id":"call_2""#,
+            ),
+            (
+                r#""output":"cobalt, ochre""#,
+                r#""output":"cobalt, ochre","output":"other""#,
+            ),
+            (r#""summary_text""#, r#""summary_text","type":"dup""#),
+            (
+                r#""Developer setup prompt.""#,
+                r#""Developer setup prompt.","text":"dup""#,
+            ),
+            ("9a3f7c12", "9A3F7C12"),
+            (r#""session_id":"9a3f7c12"#, r#""session_id":"8a3f7c12"#),
+            (r#""cwd":"/studio/kiln""#, r#""cwd":"studio/kiln""#),
+            ("2026-06-15T09:59:58.250Z", "2025-02-29T00:00:00Z"),
+            ("2026-06-15T10:00:07Z", "2026-06-15T24:00:00Z"),
+            ("2026-06-15T10:00:07Z", "2026-06-15T10:00:07+00:00"),
+            (r#""type":"event_msg""#, r#""type":"custom_event""#),
+            (r#""type":"reasoning""#, r#""type":"tool_call""#),
+            (r#""role":"developer""#, r#""role":"system""#),
+            (r#""id":"r-2""#, r#""id":null"#),
+            (r#""id":"r-2""#, r#""id":"r-1""#),
+            (
+                r#""role":"user","content":[{"type":"input_text","text":"Switch"#,
+                r#""role":"user","reply_to":"q-1","content":[{"type":"input_text","text":"Switch"#,
+            ),
+            (
+                r#"{"type":"input_text","text":"Switch to satin ochre instead."}"#,
+                r#"{"type":"output_text","text":"Switch to satin ochre instead."}"#,
+            ),
+            (
+                r#"{"type":"input_text","text":"Switch to satin ochre instead."}"#,
+                r#"{"type":"input_text","text":"Switch to satin ochre instead.","extra":1}"#,
+            ),
+            (
+                r#"{"type":"input_text","text":"Switch to satin ochre instead."}"#,
+                r#"{"type":"input_text","text":"   \t\n"}"#,
+            ),
+        ] {
+            let damaged = s3.replacen(before, after, 1);
+            assert_ne!(damaged, s3, "{before}");
+            reject_unified(damaged, InvalidInput);
+        }
+
+        // Ordinal consistency: header with ordinal requires sequential ordinals across skipped rows.
+        let header_ord = S3_HEADER.replacen(
+            r#""type":"session_meta""#,
+            r#""ordinal":0,"type":"session_meta""#,
+            1,
+        );
+        let turn_ord = S3_TURN.replacen(
+            r#""type":"turn_context""#,
+            r#""ordinal":1,"type":"turn_context""#,
+            1,
+        );
+        let r1_ord2 = S3_R1.replacen(
+            r#""type":"response_item""#,
+            r#""ordinal":2,"type":"response_item""#,
+            1,
+        );
+        let r1_ord1 = S3_R1.replacen(
+            r#""type":"response_item""#,
+            r#""ordinal":1,"type":"response_item""#,
+            1,
+        );
+        assert!(import_unified(format!("{header_ord}\n{turn_ord}\n{r1_ord2}\n")).is_ok());
+        // Missing ordinal on body when header had ordinal -> rejected.
+        reject_unified(
+            format!("{header_ord}\n{S3_TURN}\n{r1_ord2}\n"),
+            InvalidInput,
+        );
+        // Non-sequential ordinal (skipping turn_context ordinal) -> rejected.
+        reject_unified(
+            format!("{header_ord}\n{turn_ord}\n{r1_ord1}\n"),
+            InvalidInput,
+        );
+        // Ordinal on body when header omitted ordinal -> rejected.
+        reject_unified(format!("{S3_HEADER}\n{turn_ord}\n{S3_R1}\n"), InvalidInput);
+        // Duplicate escaped ordinal on a skipped row -> rejected.
+        let turn_dup_ord = S3_TURN.replacen(
+            r#""type":"turn_context""#,
+            r#""ordinal":1,"\u006frdinal":1,"type":"turn_context""#,
+            1,
+        );
+        reject_unified(
+            format!("{header_ord}\n{turn_dup_ord}\n{r1_ord2}\n"),
+            InvalidInput,
+        );
+        // Message ID length limit in unified import: 94 OK / 95 InvalidInput.
+        let id_94 = "q".repeat(94);
+        let ok_id = format!("{S3_HEADER}\n{}\n", S3_R1.replace("r-1", &id_94));
+        assert!(import_unified(&ok_id).is_ok());
+        let bad_id = format!("{S3_HEADER}\n{}\n", S3_R1.replace("r-1", &"q".repeat(95)));
+        reject_unified(bad_id, InvalidInput);
+        // Non-u64 ordinal (`0.0`, `-0`, `null`) -> rejected.
+        for bad_ord in ["0.0", "-0", "null", "1"] {
+            let h = S3_HEADER.replacen(
+                r#""type":"session_meta""#,
+                &format!(r#""ordinal":{bad_ord},"type":"session_meta""#),
+                1,
+            );
+            reject_unified(format!("{h}\n{r1_ord1}\n"), InvalidInput);
+        }
+    }
+
+    fn bind_input(header: &Value, rollout: &[u8]) -> Vec<u8> {
+        let mut out = header.to_string().into_bytes();
+        out.push(b'\n');
+        out.extend_from_slice(rollout);
+        out
+    }
+
+    #[test]
+    fn bind_codex_links_question_reply_supersedes_without_self_authentication() {
+        let s3 = s3_rollout();
+        let file_sha = sha256_hex(s3.as_bytes());
+        let q_text = "Which glaze finish should we fire?\nNeed kiln choice today.";
+        let r1_text = "Use matte cobalt.";
+        let r2_text = "Switch to satin ochre instead.";
+
+        let header = json!({
+            "schema": 1,
+            "profile": "unified",
+            "origin": "Bay-7",
+            "revision": 23,
+            "project": "harbor",
+            "scope": "pier",
+            "tick": 42,
+            "file_sha256": file_sha,
+            "links": [
+                {
+                    "line": 4,
+                    "content_sha256": sha256_hex(q_text.as_bytes()),
+                    "kind": "question"
+                },
+                {
+                    "line": 8,
+                    "content_sha256": sha256_hex(r1_text.as_bytes()),
+                    "kind": "reply",
+                    "reply_to_line": 4
+                },
+                {
+                    "line": 10,
+                    "content_sha256": sha256_hex(r2_text.as_bytes()),
+                    "kind": "reply",
+                    "reply_to_line": 4,
+                    "supersedes_line": 8,
+                    "cites_lines": [4]
+                }
+            ]
+        });
+
+        let bound_bytes = success(BIND, &bind_input(&header, s3.as_bytes()));
+        let bound_records: Vec<Record> = std::str::from_utf8(&bound_bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(bound_records.len(), 3);
+        // Zero Record::Witness or Record::Withdraw emitted!
+        assert!(
+            bound_records
+                .iter()
+                .all(|record| matches!(record, Record::Event { .. }))
+        );
+
+        // Library compose_structural_records matches CLI output byte-for-byte.
+        let imported = import_unified(&s3).unwrap();
+        let lib_links: Vec<StructuralLink> =
+            serde_json::from_value(header["links"].clone()).unwrap();
+        let composed = compose_structural_records(&imported, &file_sha, &lib_links).unwrap();
+        assert_eq!(bound_records, composed);
+        assert_eq!(bound_bytes, jsonl(&composed));
+
+        // Pipe bind-codex output into `trace`: follows Question -> Reply -> supersedes (NO missing_question),
+        // yet MUST stay Status::Unknown, current=None, gap=Some("no_direct_reply"),
+        // with Actor::Unknown, Delivery::Unknown, witnessed_at=None on EVERY citation!
+        let trace_args = [
+            "trace",
+            "--project=harbor",
+            "--scope=pier",
+            "--query=glaze finish",
+        ];
+        let traced: Response = serde_json::from_slice(&success(&trace_args, &bound_bytes)).unwrap();
+        assert!(traced.complete);
+        assert_eq!(traced.evidence.len(), 3);
+        assert_eq!(traced.status, Status::Unknown);
+        assert_eq!(traced.current, None);
+        assert_eq!(traced.gap.as_deref(), Some("no_direct_reply"));
+        assert_ne!(traced.gap.as_deref(), Some("missing_question"));
+        for citation in &traced.evidence {
+            assert_eq!(citation.actor, Actor::Unknown);
+            assert_eq!(citation.delivery, Delivery::Unknown);
+            assert_eq!(citation.witnessed_at, None);
+        }
+
+        // Verify the structural links point to the deterministic imported Event IDs.
+        let q_id = format!("c:Bay-7:23:{file_sha}:4");
+        let r1_id = format!("c:Bay-7:23:{file_sha}:8");
+        let r2_id = format!("c:Bay-7:23:{file_sha}:10");
+        let ev_r2 = traced
+            .evidence
+            .iter()
+            .find(|c| c.event.id == r2_id)
+            .unwrap();
+        assert_eq!(ev_r2.event.kind, Kind::Reply);
+        assert_eq!(ev_r2.event.reply_to.as_deref(), Some(q_id.as_str()));
+        assert_eq!(ev_r2.event.supersedes.as_deref(), Some(r1_id.as_str()));
+        assert_eq!(ev_r2.event.cites, vec![q_id]);
+
+        // Separately composing independent external Record::Witness records into Snapshot::apply()
+        // on top of bind-codex output resolves Status::Supported cleanly!
+        let mut snapshot = Snapshot::default();
+        snapshot.apply(&bound_records).unwrap();
+        snapshot
+            .apply(&[
+                Record::Witness {
+                    id: r1_id,
+                    actor: Actor::Owner,
+                    delivery: Delivery::Direct,
+                    seen: 42,
+                },
+                Record::Witness {
+                    id: r2_id.clone(),
+                    actor: Actor::Owner,
+                    delivery: Delivery::Direct,
+                    seen: 42,
+                },
+            ])
+            .unwrap();
+        let supported = snapshot
+            .query(&Request {
+                mode: Mode::Trace,
+                anchor: Anchor::Text("glaze finish".into()),
+                project: "harbor".into(),
+                scope: "pier".into(),
+                valid_at: u64::MAX,
+                known_at: u64::MAX,
+                max_reads: 6,
+                max_bytes: 8192,
+                expected_generation: None,
+            })
+            .unwrap();
+        assert!(supported.complete);
+        assert_eq!(supported.status, Status::Supported);
+        assert_eq!(supported.current.as_deref(), Some(r2_id.as_str()));
+        assert_eq!(supported.gap, None);
+    }
+
+    #[test]
+    fn bind_codex_rejects_authority_fields_tampered_digests_and_invalid_links() {
+        let s3 = s3_rollout();
+        let file_sha = sha256_hex(s3.as_bytes());
+        let q_sha = sha256_hex(b"Which glaze finish should we fire?\nNeed kiln choice today.");
+        let r1_sha = sha256_hex(b"Use matte cobalt.");
+        let base_header = json!({
+            "schema": 1,
+            "profile": "unified",
+            "origin": "Bay-7",
+            "revision": 23,
+            "project": "harbor",
+            "scope": "pier",
+            "tick": 42,
+            "file_sha256": file_sha,
+            "links": [
+                {"line": 4, "content_sha256": q_sha, "kind": "question"},
+                {"line": 8, "content_sha256": r1_sha, "kind": "reply", "reply_to_line": 4}
+            ]
+        });
+
+        // Passing witness, actor, delivery, or witnessed_at anywhere in header or links fails closed!
+        for forbidden in ["witness", "actor", "delivery", "witnessed_at"] {
+            let mut top = base_header.clone();
+            top[forbidden] = json!("owner");
+            failure(
+                run(BIND, &bind_input(&top, s3.as_bytes())),
+                2,
+                "invalid_input",
+            );
+
+            let mut nested = base_header.clone();
+            nested["links"][0][forbidden] = json!("direct");
+            failure(
+                run(BIND, &bind_input(&nested, s3.as_bytes())),
+                2,
+                "invalid_input",
+            );
+        }
+
+        // Reject positional StructuralLink arrays (truncated and full) and externally-tagged kind
+        // both directly via serde_json and inside bind-codex links.
+        for bad_link in [
+            json!([4, q_sha, "question"]),
+            json!([4, q_sha, "question", null, [], null, null]),
+            json!({"line": 4, "content_sha256": q_sha, "kind": {"question": null}}),
+        ] {
+            assert!(
+                serde_json::from_str::<StructuralLink>(&bad_link.to_string()).is_err(),
+                "{bad_link}"
+            );
+            let mut h = base_header.clone();
+            h["links"] = json!([bad_link]);
+            failure(
+                run(BIND, &bind_input(&h, s3.as_bytes())),
+                2,
+                "invalid_input",
+            );
+        }
+
+        // Reject explicit null profile, bad schema, duplicate keys, extra CLI args, and >16KiB header.
+        for bad_hdr in [
+            {
+                let mut h = base_header.clone();
+                h["profile"] = Value::Null;
+                h.to_string()
+            },
+            {
+                let mut h = base_header.clone();
+                h["profile"] = json!({"unified": null});
+                h.to_string()
+            },
+            {
+                let mut h = base_header.clone();
+                h["schema"] = json!(2);
+                h.to_string()
+            },
+            base_header
+                .to_string()
+                .replace(r#""schema":1"#, r#""schema":1,"schema":1"#),
+            base_header
+                .to_string()
+                .replace(r#""line":4"#, r#""line":4,"\u006cine":4"#),
+            format!("{base_header}\r"),
+            json!([
+                1,
+                "unified",
+                "Bay-7",
+                23,
+                "harbor",
+                "pier",
+                42,
+                file_sha,
+                []
+            ])
+            .to_string(),
+        ] {
+            let payload = [bad_hdr.as_bytes(), b"\n", s3.as_bytes()].concat();
+            failure(run(BIND, &payload), 2, "invalid_input");
+        }
+        // Reject non-UTF-8 bytes in bind-codex header line.
+        let bad_utf8_hdr = [b"{\"x\":\"\xff\"}\n".as_slice(), s3.as_bytes()].concat();
+        failure(run(BIND, &bad_utf8_hdr), 2, "invalid_input");
+        // Header exact 16 KiB boundary succeeds; 16 KiB + 1 fails as limit.
+        let base_str = base_header.to_string();
+        let padded = format!("{base_str:<16384}");
+        assert_eq!(padded.len(), 16_384);
+        let ok_padded = [padded.as_bytes(), b"\n", s3.as_bytes()].concat();
+        assert!(!success(BIND, &ok_padded).is_empty());
+        let over_padded = [padded.as_bytes(), b" \n", s3.as_bytes()].concat();
+        failure(run(BIND, &over_padded), 2, "limit");
+
+        // Positive check for `corrects_line` structural link.
+        let mut with_corrects = base_header.clone();
+        with_corrects["links"] = json!([
+            {"line": 4, "content_sha256": q_sha, "kind": "question"},
+            {"line": 8, "content_sha256": r1_sha, "kind": "reply", "reply_to_line": 4},
+            {
+                "line": 10,
+                "content_sha256": sha256_hex(b"Switch to satin ochre instead."),
+                "kind": "reply",
+                "reply_to_line": 4,
+                "corrects_line": 8
+            }
+        ]);
+        let corr_bytes = success(BIND, &bind_input(&with_corrects, s3.as_bytes()));
+        let corr_records: Vec<Record> = std::str::from_utf8(&corr_bytes)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let Record::Event { event } = &corr_records[2] else {
+            panic!("expected event");
+        };
+        assert_eq!(
+            event.corrects.as_deref(),
+            Some(format!("c:Bay-7:23:{file_sha}:8").as_str())
+        );
+
+        // Extra CLI args to bind-codex fail closed as invalid_options.
+        for args in [
+            &["bind-codex", "--help"][..],
+            &["bind-codex", "--extra"][..],
+            &["bind-codex", "file.jsonl"][..],
+            &["bind-codex", "--"][..],
+        ] {
+            failure(run(args, b""), 2, "invalid_options");
+        }
+
+        // Invalid options inside header fail closed as invalid_options.
+        let mut bad_origin = base_header.clone();
+        bad_origin["origin"] = json!("bad.origin");
+        failure(
+            run(BIND, &bind_input(&bad_origin, s3.as_bytes())),
+            2,
+            "invalid_options",
+        );
+
+        // Tampered file_sha256, uppercase file_sha256, tampered content_sha256,
+        // non-message/skipped target line, duplicate link line, self-link, >16 cites all fail closed!
+        let imported = import_unified(&s3).unwrap();
+        let bad_cases = [
+            // Tampered file_sha256
+            {
+                let mut h = base_header.clone();
+                h["file_sha256"] = json!("0".repeat(64));
+                h
+            },
+            // Uppercase file_sha256
+            {
+                let mut h = base_header.clone();
+                h["file_sha256"] = json!(file_sha.to_uppercase());
+                h
+            },
+            // Tampered content_sha256
+            {
+                let mut h = base_header.clone();
+                h["links"][0]["content_sha256"] = json!("f".repeat(64));
+                h
+            },
+            // Uppercase content_sha256
+            {
+                let mut h = base_header.clone();
+                h["links"][0]["content_sha256"] = json!(q_sha.to_uppercase());
+                h
+            },
+            // Non-message line (header line 1)
+            {
+                let mut h = base_header.clone();
+                h["links"][0]["line"] = json!(1);
+                h
+            },
+            // Skipped line (line 3 developer message)
+            {
+                let mut h = base_header.clone();
+                h["links"][0]["line"] = json!(3);
+                h
+            },
+            // Invalid target line (line 2 turn_context)
+            {
+                let mut h = base_header.clone();
+                h["links"][1]["reply_to_line"] = json!(2);
+                h
+            },
+            // Invalid target line in cites_lines (line 5 reasoning)
+            {
+                let mut h = base_header.clone();
+                h["links"][1]["cites_lines"] = json!([5]);
+                h
+            },
+            // Duplicate link line
+            {
+                let mut h = base_header.clone();
+                h["links"] = json!([
+                    {"line": 4, "content_sha256": q_sha, "kind": "question"},
+                    {"line": 4, "content_sha256": q_sha, "kind": "note"}
+                ]);
+                h
+            },
+            // Self-link on reply_to_line
+            {
+                let mut h = base_header.clone();
+                h["links"][1]["reply_to_line"] = json!(8);
+                h
+            },
+            // Self-link on cites_lines
+            {
+                let mut h = base_header.clone();
+                h["links"][1]["cites_lines"] = json!([8]);
+                h
+            },
+            // Self-link on corrects_line
+            {
+                let mut h = base_header.clone();
+                h["links"][1]["corrects_line"] = json!(8);
+                h
+            },
+            // Self-link on supersedes_line
+            {
+                let mut h = base_header.clone();
+                h["links"][1]["supersedes_line"] = json!(8);
+                h
+            },
+            // Duplicate cites_lines entry
+            {
+                let mut h = base_header.clone();
+                h["links"][1]["cites_lines"] = json!([4, 4]);
+                h
+            },
+            // Too many cites (> 16)
+            {
+                let mut h = base_header.clone();
+                h["links"][1]["cites_lines"] = json!(vec![4usize; 17]);
+                h
+            },
+        ];
+
+        for bad in bad_cases {
+            failure(
+                run(BIND, &bind_input(&bad, s3.as_bytes())),
+                2,
+                "invalid_input",
+            );
+            let links: Vec<StructuralLink> = serde_json::from_value(bad["links"].clone()).unwrap();
+            assert_eq!(
+                compose_structural_records(&imported, bad["file_sha256"].as_str().unwrap(), &links),
+                Err(InvalidInput)
+            );
+        }
+
+        // Strict profile is default when "profile" is omitted from bind-codex header:
+        // rejects S3, accepts S2.
+        let mut s3_no_profile = base_header.clone();
+        s3_no_profile.as_object_mut().unwrap().remove("profile");
+        failure(
+            run(BIND, &bind_input(&s3_no_profile, s3.as_bytes())),
+            2,
+            "invalid_input",
+        );
+
+        let s2 = rollout();
+        let s2_header = json!({
+            "schema": 1,
+            "origin": "Bay-7",
+            "revision": 23,
+            "project": "harbor",
+            "scope": "pier",
+            "tick": 42,
+            "file_sha256": SHA,
+            "links": [
+                {
+                    "line": 2,
+                    "content_sha256": sha256_hex("  Tilt the lantern 7°?\n\"Amber\" ★  ".as_bytes()),
+                    "kind": "question"
+                },
+                {
+                    "line": 3,
+                    "content_sha256": sha256_hex(b"Keep the lantern level."),
+                    "kind": "reply",
+                    "reply_to_line": 2
+                }
+            ]
+        });
+        let s2_bound = success(BIND, &bind_input(&s2_header, s2.as_bytes()));
+        let s2_traced = query("trace", &s2_bound);
+        assert_eq!(s2_traced.status, Status::Unknown);
+        assert_eq!(s2_traced.gap.as_deref(), Some("no_direct_reply"));
+        assert_eq!(s2_traced.evidence.len(), 2);
+
+        // Closed stdout pipe on bind-codex reports exit 3 `io`.
+        #[cfg(unix)]
+        {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let out = run_with_stdout(BIND, &bind_input(&s2_header, s2.as_bytes()), writer.into());
+            failure(out, 3, "io");
+        }
+    }
+}
