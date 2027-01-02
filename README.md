@@ -44,14 +44,38 @@ check the producer's exit status before searching.
 ```
 
 This accepts a narrow [Codex rollout](https://github.com/openai/codex/blob/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/rollout/src/recorder.rs#L2317-L2357)
-shape. Files with tools, extra metadata, multiple content blocks or unsupported
-events fail as a whole. Keep the original bytes to locate the cited record.
-The caller supplies the origin, revision, project, scope and synthetic clock.
-Imported messages are notes with no witnesses or inferred decisions.
+shape by default (`--profile strict`). Pass `--profile unified` (or
+`codex::import_rollout_with_profile(..., RolloutProfile::Unified)`) to accept
+shared Codex rollouts with optional sequential `ordinal`, extra `session_meta`
+metadata keys, 20- or 24-character UTC timestamps, multi-part message content
+arrays joined with LF, and safe bounded skipping of `turn_context`, `event_msg`,
+`function_call`, `function_call_output`, `reasoning`, and `developer` rows while
+enforcing identical file, line, text, framing and recursive duplicate-key limits.
+Keep the original bytes to locate the cited record. The caller supplies the
+origin, revision, project, scope and synthetic clock. Imported messages are
+notes with no witnesses or inferred decisions.
+
+## Attach explicit structural links (`bind-codex`)
+
+Use `bind-codex` (or `codex::compose_structural_records`) when a caller already
+has explicit intra-rollout structural links (`question`, `reply`, `reply_to_line`,
+`cites_lines`, `corrects_line`, `supersedes_line`) verified against the file
+SHA-256 and each linked line's decoded text SHA-256. The first stdin line is a
+schema-1 JSON header (at most 16 KiB excluding LF) with optional `"profile"`
+(`"strict"` by default, or `"unified"`), import options, `file_sha256` and
+`links`, followed by the unmodified rollout bytes. No extra CLI arguments are
+accepted.
+
+`bind-codex` is strictly structural linkage only. It rejects `witness`, `actor`,
+`delivery` and `witnessed_at` fields and emits only `Record::Event` lines with
+zero `Record::Witness` records. Every bound event stays unwitnessed
+(`actor: unknown`, `delivery: unknown`, `witnessed_at: null`) and cannot
+self-authenticate a decision in `trace` until an independent external witness
+stream supplies `Record::Witness` records to `Snapshot::apply`.
 
 ## Check a fictional Codex citation
 
-Use `verify-codex` when you already have an independent reference to a passage. It checks the bytes of one file supplied on stdin. It never looks for sessions. For a library call, pass the expected binding and the complete set of candidates to `codex::check_bytes`. This command has its own strict format. A paginated file accepted by the importer does not fit the byte-check schema.
+Use `verify-codex` when you already have an independent reference to a passage. It checks the bytes of one file supplied on stdin. It never looks for sessions. For a library call, pass the expected binding and the complete set of candidates to `codex::check_bytes` (strict profile) or `codex::check_bytes_with_profile`. Add `"profile": "unified"` to the `verify-codex` JSON header to verify rollouts imported under `--profile unified` using the same shared parser, including multi-part message spans (spans crossing a part boundary or escape fail as `not_literal`). By default (`"profile"` omitted or `"strict"`), this command keeps its strict format.
 
 The first line is a JSON header with the expected binding and the observed origin and revision for each candidate. Use an independent, trusted source for the binding. With exactly one candidate, append the unmodified JSONL file, including its final LF. File offsets start at zero just after the header LF.
 

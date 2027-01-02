@@ -1,8 +1,12 @@
-use super::{MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_LINES, Object, Part, timestamp, uuid};
+use super::{
+    MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_LINES, Object, Part, RolloutProfile, UnifiedError,
+    UnifiedRules, parse_unified_rollout, sha256_hex, timestamp, uuid,
+};
 use crate::replay::identifier;
 use crate::{Error, Event, Kind, MAX_INPUT, MAX_LINE, MAX_TEXT, Record, Snapshot, digest};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Caller-supplied identity, scope and observation time for one rollout.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,9 +186,74 @@ fn check_output(records: &[Record]) -> Result<(), ImportError> {
         })
 }
 
-/// Import a complete, LF-terminated rollout as notes without witnesses or links.
+/// Explicit structural classification and intra-rollout links for one imported line.
+///
+/// Carries no witness, actor or delivery fields; linked records remain unwitnessed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StructuralLink {
+    pub line: usize,
+    pub content_sha256: String,
+    pub kind: Kind,
+    pub reply_to_line: Option<usize>,
+    pub cites_lines: Vec<usize>,
+    pub corrects_line: Option<usize>,
+    pub supersedes_line: Option<usize>,
+}
+
+impl<'de> Deserialize<'de> for StructuralLink {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            line: usize,
+            content_sha256: String,
+            #[serde(deserialize_with = "crate::wire::label")]
+            kind: Kind,
+            #[serde(default)]
+            reply_to_line: Option<usize>,
+            #[serde(default)]
+            cites_lines: Vec<usize>,
+            #[serde(default)]
+            corrects_line: Option<usize>,
+            #[serde(default)]
+            supersedes_line: Option<usize>,
+        }
+
+        let Object(fields) = Object::<Fields>::deserialize(input)?;
+        Ok(Self {
+            line: fields.line,
+            content_sha256: fields.content_sha256,
+            kind: fields.kind,
+            reply_to_line: fields.reply_to_line,
+            cites_lines: fields.cites_lines,
+            corrects_line: fields.corrects_line,
+            supersedes_line: fields.supersedes_line,
+        })
+    }
+}
+
+/// Import a complete, LF-terminated rollout as notes without witnesses or links
+/// using the strict profile.
 /// Source timestamps are retained in locations. Both event clocks use the caller's tick.
 pub fn import_rollout(bytes: &[u8], options: &ImportOptions) -> Result<Imported, ImportError> {
+    import_rollout_with_profile(bytes, options, RolloutProfile::Strict)
+}
+
+/// Import a complete, LF-terminated rollout as notes without witnesses or links
+/// using the selected rollout profile.
+/// Source timestamps are retained in locations. Both event clocks use the caller's tick.
+pub fn import_rollout_with_profile(
+    bytes: &[u8],
+    options: &ImportOptions,
+    profile: RolloutProfile,
+) -> Result<Imported, ImportError> {
+    match profile {
+        RolloutProfile::Strict => import_rollout_strict(bytes, options),
+        RolloutProfile::Unified => import_rollout_unified(bytes, options),
+    }
+}
+
+fn import_rollout_strict(bytes: &[u8], options: &ImportOptions) -> Result<Imported, ImportError> {
     options.validate()?;
     let file = file_text(bytes)?;
     let mut lines = file.split_inclusive('\n').enumerate();
@@ -253,4 +322,149 @@ pub fn import_rollout(bytes: &[u8], options: &ImportOptions) -> Result<Imported,
         file_sha256,
         locations,
     })
+}
+
+fn import_rollout_unified(bytes: &[u8], options: &ImportOptions) -> Result<Imported, ImportError> {
+    options.validate()?;
+    let rollout = parse_unified_rollout(
+        bytes,
+        UnifiedRules {
+            max_id_len: 94,
+            max_text_bytes: Some(MAX_TEXT),
+            reject_blank_text: true,
+        },
+    )
+    .map_err(|err| match err {
+        UnifiedError::Limit => ImportError::Limit,
+        UnifiedError::Malformed => ImportError::InvalidInput,
+    })?;
+    let origin = &options.origin;
+    let revision = options.revision;
+    let source = format!("codex:{origin}:{}", rollout.session_id);
+    let file_sha256 = digest(bytes);
+    let mut records = Vec::with_capacity(rollout.messages.len());
+    let mut locations = Vec::with_capacity(rollout.messages.len());
+    for message in rollout.messages {
+        let line = message.line;
+        let native = match &message.id {
+            Some(id) => format!("m:{id}"),
+            None => format!("l:{revision}:{line}"),
+        };
+        records.push(Record::Event {
+            event: Box::new(Event {
+                id: format!("c:{origin}:{revision}:{file_sha256}:{line}"),
+                source: source.clone(),
+                native,
+                revision,
+                project: options.project.clone(),
+                scope: options.scope.clone(),
+                kind: Kind::Note,
+                role: message.role,
+                effective: options.tick,
+                seen: options.tick,
+                text: message.text,
+                reply_to: None,
+                cites: Vec::new(),
+                corrects: None,
+                supersedes: None,
+                mirror_of: None,
+            }),
+        });
+        let end = message.line_start + message.line_raw.len();
+        locations.push(Location {
+            line,
+            raw: [message.line_start, end - 1],
+            timestamp: message.timestamp,
+            message_id: message.id,
+        });
+    }
+    check_output(&records)?;
+    Ok(Imported {
+        records,
+        file_sha256,
+        locations,
+    })
+}
+
+/// Apply caller-supplied structural links to an imported rollout without adding witnesses.
+///
+/// Verifies the complete file digest, per-line decoded content digests and intra-file
+/// targets atomically before returning only `Record::Event` values.
+pub fn compose_structural_records(
+    imported: &Imported,
+    expected_file_sha256: &str,
+    links: &[StructuralLink],
+) -> Result<Vec<Record>, ImportError> {
+    if !sha256_hex(expected_file_sha256)
+        || expected_file_sha256 != imported.file_sha256
+        || imported.records.is_empty()
+        || imported.records.len() != imported.locations.len()
+    {
+        return Err(ImportError::InvalidInput);
+    }
+
+    let mut by_line = BTreeMap::new();
+    for (idx, (record, location)) in imported.records.iter().zip(&imported.locations).enumerate() {
+        let Record::Event { event } = record else {
+            return Err(ImportError::InvalidInput);
+        };
+        let content_hash = digest(event.text.as_bytes());
+        if by_line
+            .insert(location.line, (idx, event.id.clone(), content_hash))
+            .is_some()
+        {
+            return Err(ImportError::InvalidInput);
+        }
+    }
+
+    let mut records = imported.records.clone();
+    let mut seen_lines = BTreeSet::new();
+    for link in links {
+        if !seen_lines.insert(link.line)
+            || !sha256_hex(&link.content_sha256)
+            || link.cites_lines.len() > 16
+        {
+            return Err(ImportError::InvalidInput);
+        }
+        let Some(&(record_idx, _, ref actual_hash)) = by_line.get(&link.line) else {
+            return Err(ImportError::InvalidInput);
+        };
+        if link.content_sha256 != *actual_hash {
+            return Err(ImportError::InvalidInput);
+        }
+
+        let resolve = |target_line: usize| -> Result<String, ImportError> {
+            if target_line == link.line {
+                return Err(ImportError::InvalidInput);
+            }
+            by_line
+                .get(&target_line)
+                .map(|(_, id, _)| id.clone())
+                .ok_or(ImportError::InvalidInput)
+        };
+
+        let reply_to = link.reply_to_line.map(resolve).transpose()?;
+        let mut seen_cites = BTreeSet::new();
+        let mut cites = Vec::with_capacity(link.cites_lines.len());
+        for &target_line in &link.cites_lines {
+            if !seen_cites.insert(target_line) {
+                return Err(ImportError::InvalidInput);
+            }
+            cites.push(resolve(target_line)?);
+        }
+        let corrects = link.corrects_line.map(resolve).transpose()?;
+        let supersedes = link.supersedes_line.map(resolve).transpose()?;
+
+        let Record::Event { event } = &mut records[record_idx] else {
+            return Err(ImportError::InvalidInput);
+        };
+        event.kind = link.kind;
+        event.reply_to = reply_to;
+        event.cites = cites;
+        event.corrects = corrects;
+        event.supersedes = supersedes;
+    }
+
+    check_output(&records)?;
+    Ok(records)
 }
