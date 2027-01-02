@@ -94,6 +94,10 @@ This command accepts a narrow subset of the [Codex rollout format](https://githu
 
 Exit 0 means a byte match. Exit 1 means unknown, including missing or ambiguous candidates. Exit 2 indicates a bad invocation or header. Exit 3 indicates an I/O failure. A match proves only consistency with the supplied binding. The caller must independently establish provenance, check access and revalidate freshness and withdrawal before sharing a result. No identity, permission or decision follows from matching bytes.
 
+## Operational telemetry
+
+Operational telemetry is opt-in and off by default, keeping stdout and stderr byte-identical unless requested. Pass `--emit-telemetry` to `search`, `trace` or `import-codex`, or set `"emit_telemetry": true` in the first-line JSON header of `verify-codex` or `bind-codex`, to emit one compact schema-1 JSON line of closed counters and enums on stderr without changing stdout. Library callers can use `Snapshot::query_with_telemetry`, `codex::import_rollout_with_telemetry`, `codex::check_bytes_with_telemetry` and `codex::compose_structural_records_with_telemetry`. Telemetry structs carry no freeform strings, raw queries, message text, identifiers, paths or wall-clock timestamps.
+
 ## Trust and limits
 
 Use invented data only. Anyone who can write a fixture can supply a witness. The library evaluates explicit fictional bindings, never authenticates a human and never decides real policy. The caller is responsible for isolating the input, supplying the full current withdrawal history and discarding obsolete responses. Logical suppression in one in-memory snapshot cannot erase a source, a previous export or a backup. Do not use this tool to filter an untrusted or confidential archive.

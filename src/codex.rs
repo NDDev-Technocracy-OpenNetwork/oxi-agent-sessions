@@ -12,8 +12,9 @@ use std::marker::PhantomData;
 
 mod import;
 pub use import::{
-    ImportError, ImportOptions, Imported, Location, StructuralLink, compose_structural_records,
-    import_rollout, import_rollout_with_profile,
+    BindTelemetry, ImportError, ImportOptions, ImportOutcome, ImportTelemetry, Imported, Location,
+    StructuralLink, compose_structural_records, compose_structural_records_with_telemetry,
+    import_rollout, import_rollout_with_profile, import_rollout_with_telemetry,
 };
 
 /// Rollout format profile for Codex import and byte verification.
@@ -23,6 +24,77 @@ pub enum RolloutProfile {
     #[default]
     Strict,
     Unified,
+}
+
+/// Counts of valid non-message rows skipped by the unified rollout parser.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkippedRowCounts {
+    pub turn_context: usize,
+    pub event_msg: usize,
+    pub function_call: usize,
+    pub function_call_output: usize,
+    pub reasoning: usize,
+    pub developer_message: usize,
+}
+
+impl SkippedRowCounts {
+    /// Return the sum of all skipped row kinds, or `None` on `usize` overflow.
+    pub fn checked_total(self) -> Option<usize> {
+        self.turn_context
+            .checked_add(self.event_msg)?
+            .checked_add(self.function_call)?
+            .checked_add(self.function_call_output)?
+            .checked_add(self.reasoning)?
+            .checked_add(self.developer_message)
+    }
+
+    pub(crate) fn total(self) -> usize {
+        self.checked_total()
+            .expect("parsed rollout skipped rows fit within MAX_LINES")
+    }
+}
+
+/// Closed outcome classification for byte verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyOutcome {
+    BytesMatch,
+    Missing,
+    Ambiguous,
+    InvalidBinding,
+    Limit,
+    Malformed,
+    Mismatch,
+    NotLiteral,
+}
+
+impl From<Gap> for VerifyOutcome {
+    fn from(gap: Gap) -> Self {
+        match gap {
+            Gap::Missing => Self::Missing,
+            Gap::Ambiguous => Self::Ambiguous,
+            Gap::InvalidBinding => Self::InvalidBinding,
+            Gap::Limit => Self::Limit,
+            Gap::Malformed => Self::Malformed,
+            Gap::Mismatch => Self::Mismatch,
+            Gap::NotLiteral => Self::NotLiteral,
+        }
+    }
+}
+
+/// Closed numeric and enum counters for one byte verification check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyTelemetry {
+    pub schema: u8,
+    pub profile: RolloutProfile,
+    pub candidate_count: usize,
+    pub scanned_lines: usize,
+    pub file_bytes: usize,
+    pub rows_skipped_non_message: usize,
+    pub rows_skipped_by_kind: SkippedRowCounts,
+    pub outcome: VerifyOutcome,
 }
 
 /// Maximum size of one source file, including every line feed.
@@ -241,10 +313,17 @@ fn take_object(
     }
 }
 
-fn parse_unified_rollout(
-    bytes: &[u8],
+#[derive(Default)]
+struct UnifiedStats {
+    scanned_lines: usize,
+    skipped: SkippedRowCounts,
+}
+
+fn parse_unified_rollout<'a>(
+    bytes: &'a [u8],
     rules: UnifiedRules,
-) -> Result<UnifiedRollout<'_>, UnifiedError> {
+    stats: &mut UnifiedStats,
+) -> Result<UnifiedRollout<'a>, UnifiedError> {
     if bytes.len() > MAX_FILE_BYTES
         || bytes
             .split_inclusive(|&b| b == b'\n')
@@ -265,6 +344,7 @@ fn parse_unified_rollout(
     let mut line_start = 0;
 
     for (index, raw_line) in file.split_inclusive('\n').enumerate() {
+        stats.scanned_lines += 1;
         let StrictJson::Object(mut row) =
             serde_json::from_str::<StrictJson>(raw_line).map_err(|_| UnifiedError::Malformed)?
         else {
@@ -310,15 +390,18 @@ fn parse_unified_rollout(
                 return Err(UnifiedError::Malformed);
             }
             match row_type.as_str() {
-                "turn_context" | "event_msg" => {}
+                "turn_context" => stats.skipped.turn_context += 1,
+                "event_msg" => stats.skipped.event_msg += 1,
                 "response_item" => {
                     let payload_type = take_string(&mut payload, "type")?;
                     match payload_type.as_str() {
-                        "function_call" | "function_call_output" | "reasoning" => {}
+                        "function_call" => stats.skipped.function_call += 1,
+                        "function_call_output" => stats.skipped.function_call_output += 1,
+                        "reasoning" => stats.skipped.reasoning += 1,
                         "message" => {
                             let role = take_string(&mut payload, "role")?;
                             match role.as_str() {
-                                "developer" => {}
+                                "developer" => stats.skipped.developer_message += 1,
                                 "user" | "assistant" => {
                                     let id = match payload.remove("id") {
                                         None => None,
@@ -549,7 +632,11 @@ struct Target<'a> {
     text: String,
 }
 
-fn find_target_strict<'a>(binding: &Binding, bytes: &'a [u8]) -> Result<Target<'a>, Gap> {
+fn find_target_strict<'a>(
+    binding: &Binding,
+    bytes: &'a [u8],
+    scanned_lines: &mut usize,
+) -> Result<Target<'a>, Gap> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(Gap::Limit);
     }
@@ -566,6 +653,7 @@ fn find_target_strict<'a>(binding: &Binding, bytes: &'a [u8]) -> Result<Target<'
         if index >= MAX_LINES || line.len() > MAX_LINE_BYTES {
             return Err(Gap::Limit);
         }
+        *scanned_lines += 1;
         if index == 0 {
             let meta: Metadata = payload(line, "session_meta")?;
             if !uuid(&meta.id) || meta.id != meta.session_id || !meta.cwd.starts_with('/') {
@@ -608,7 +696,11 @@ fn find_target_strict<'a>(binding: &Binding, bytes: &'a [u8]) -> Result<Target<'
     target.ok_or(Gap::Mismatch)
 }
 
-fn find_target_unified<'a>(binding: &Binding, bytes: &'a [u8]) -> Result<Target<'a>, Gap> {
+fn find_target_unified<'a>(
+    binding: &Binding,
+    bytes: &'a [u8],
+    stats: &mut UnifiedStats,
+) -> Result<Target<'a>, Gap> {
     let rollout = parse_unified_rollout(
         bytes,
         UnifiedRules {
@@ -616,6 +708,7 @@ fn find_target_unified<'a>(binding: &Binding, bytes: &'a [u8]) -> Result<Target<
             max_text_bytes: None,
             reject_blank_text: false,
         },
+        stats,
     )
     .map_err(|err| match err {
         UnifiedError::Limit => Gap::Limit,
@@ -732,32 +825,64 @@ pub fn check_bytes_with_profile(
     candidates: &[Candidate<'_>],
     profile: RolloutProfile,
 ) -> Result<Offsets, Gap> {
-    let candidate = match candidates {
-        [] => return Err(Gap::Missing),
-        [one] => one,
-        _ => return Err(Gap::Ambiguous),
+    check_bytes_with_telemetry(binding, candidates, profile).0
+}
+
+/// Check exactly one supplied candidate against a trusted external reference
+/// using the selected rollout profile and return closed operational telemetry.
+pub fn check_bytes_with_telemetry(
+    binding: &Binding,
+    candidates: &[Candidate<'_>],
+    profile: RolloutProfile,
+) -> (Result<Offsets, Gap>, VerifyTelemetry) {
+    let mut file_bytes = 0usize;
+    let mut stats = UnifiedStats::default();
+    let result = (|| -> Result<Offsets, Gap> {
+        let candidate = match candidates {
+            [] => return Err(Gap::Missing),
+            [one] => one,
+            _ => return Err(Gap::Ambiguous),
+        };
+        file_bytes = candidate.bytes.len();
+        binding.validate()?;
+        if candidate.origin != binding.origin || candidate.revision != binding.revision {
+            return Err(Gap::Mismatch);
+        }
+        let target = match profile {
+            RolloutProfile::Strict => {
+                find_target_strict(binding, candidate.bytes, &mut stats.scanned_lines)?
+            }
+            RolloutProfile::Unified => find_target_unified(binding, candidate.bytes, &mut stats)?,
+        };
+        let selected = target
+            .text
+            .get(binding.start..binding.end)
+            .ok_or(Gap::Mismatch)?;
+        if digest(candidate.bytes) != binding.file_sha256
+            || digest(target.text.as_bytes()) != binding.content_sha256
+            || digest(selected.as_bytes()) != binding.span_sha256
+        {
+            return Err(Gap::Mismatch);
+        }
+        Ok(Offsets {
+            line: binding.line,
+            decoded: [binding.start, binding.end],
+            raw: target.literal_range(binding.start, binding.end, selected)?,
+        })
+    })();
+    let outcome = match &result {
+        Ok(_) => VerifyOutcome::BytesMatch,
+        Err(gap) => VerifyOutcome::from(*gap),
     };
-    binding.validate()?;
-    if candidate.origin != binding.origin || candidate.revision != binding.revision {
-        return Err(Gap::Mismatch);
-    }
-    let target = match profile {
-        RolloutProfile::Strict => find_target_strict(binding, candidate.bytes)?,
-        RolloutProfile::Unified => find_target_unified(binding, candidate.bytes)?,
+    let telemetry = VerifyTelemetry {
+        schema: 1,
+        profile,
+        candidate_count: candidates.len(),
+        scanned_lines: stats.scanned_lines,
+        file_bytes,
+        rows_skipped_non_message: stats.skipped.total(),
+        rows_skipped_by_kind: stats.skipped,
+        outcome,
     };
-    let selected = target
-        .text
-        .get(binding.start..binding.end)
-        .ok_or(Gap::Mismatch)?;
-    if digest(candidate.bytes) != binding.file_sha256
-        || digest(target.text.as_bytes()) != binding.content_sha256
-        || digest(selected.as_bytes()) != binding.span_sha256
-    {
-        return Err(Gap::Mismatch);
-    }
-    Ok(Offsets {
-        line: binding.line,
-        decoded: [binding.start, binding.end],
-        raw: target.literal_range(binding.start, binding.end, selected)?,
-    })
+    (result, telemetry)
 }
