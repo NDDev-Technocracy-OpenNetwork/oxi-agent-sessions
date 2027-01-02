@@ -161,3 +161,86 @@ fn require_named_records_and_plain_string_witness_labels() {
     assert_ne!(malformed, DAWN);
     reject(TRACE, malformed.as_bytes(), "invalid_input");
 }
+
+#[test]
+fn cli_trace_recovers_past_note_distractor_and_fails_closed_on_ambiguity() {
+    let input = concat!(
+        r#"{"type":"event","event":{"id":"n_all","source":"loom.console","native":"n_all","revision":1,"project":"glaze","scope":"kiln","kind":"note","role":"user","effective":1,"seen":1,"text":"cobalt rim glaze finish archive notes"}}"#,
+        "\n",
+        r#"{"type":"event","event":{"id":"q1","source":"loom.console","native":"q1","revision":1,"project":"glaze","scope":"kiln","kind":"question","role":"assistant","effective":1,"seen":1,"text":"cobalt rim option"}}"#,
+        "\n",
+        r#"{"type":"event","event":{"id":"a1","source":"mill.chat","native":"a1","revision":1,"project":"glaze","scope":"kiln","kind":"reply","role":"user","effective":2,"seen":2,"text":"Use satin.","reply_to":"q1"}}"#,
+        "\n",
+        r#"{"type":"witness","id":"a1","actor":"owner","delivery":"direct","seen":2}"#,
+        "\n",
+    );
+    let search = success(
+        &[
+            "search",
+            "--project",
+            "glaze",
+            "--scope",
+            "kiln",
+            "--query",
+            "cobalt rim glaze finish",
+        ],
+        input,
+    );
+    let search_ids: Vec<_> = search
+        .evidence
+        .iter()
+        .map(|row| row.event.id.as_str())
+        .collect();
+    assert_eq!(search_ids, ["n_all", "q1"]);
+
+    let traced = success(
+        &[
+            "trace",
+            "--project",
+            "glaze",
+            "--scope",
+            "kiln",
+            "--query",
+            "cobalt rim glaze finish",
+        ],
+        input,
+    );
+    let trace_ids: Vec<_> = traced
+        .evidence
+        .iter()
+        .map(|row| row.event.id.as_str())
+        .collect();
+    assert_eq!(traced.status, Status::Supported);
+    assert_eq!(traced.current.as_deref(), Some("a1"));
+    assert!(traced.complete && traced.gap.is_none());
+    assert_eq!(trace_ids, ["q1", "a1"]);
+    assert_eq!(traced.work.reads, 3);
+
+    let ambiguous_input = format!(
+        "{input}{}\n",
+        r#"{"type":"event","event":{"id":"q2","source":"loom.console","native":"q2","revision":1,"project":"glaze","scope":"kiln","kind":"question","role":"assistant","effective":1,"seen":1,"text":"cobalt rim backup"}}"#,
+    );
+    let output = invoke(
+        &[
+            "trace",
+            "--project",
+            "glaze",
+            "--scope",
+            "kiln",
+            "--query",
+            "cobalt rim glaze finish",
+        ],
+        ambiguous_input.as_bytes(),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["schema"], json!(1));
+    assert_eq!(body["status"], json!("unknown"));
+    assert_eq!(body["current"], json!(null));
+    assert_eq!(body["complete"], json!(false));
+    assert_eq!(body["gap"], json!("ambiguous_match"));
+    assert_eq!(body["evidence"], json!([]));
+    assert_eq!(body["work"]["reads"], json!(1));
+    assert_eq!(body["work"]["evidence_bytes"], json!(2));
+}
