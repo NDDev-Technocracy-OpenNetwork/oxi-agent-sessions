@@ -1,13 +1,78 @@
-use clap::{Parser, Subcommand, error::ErrorKind};
-use oxi_agent_sessions::codex::ImportError;
+use clap::{Parser, Subcommand, ValueEnum, error::ErrorKind};
+use oxi_agent_sessions::codex::{ImportError, RolloutProfile};
 use oxi_agent_sessions::{
-    Anchor, Error, MAX_INPUT, MAX_LINE, MAX_RECORDS, Mode, Record, Request, Response, Snapshot,
+    Anchor, Error, MAX_INPUT, MAX_LINE, MAX_RECORDS, Mode, QueryTelemetry, Record, Request,
+    Response, Snapshot,
 };
+use serde::de::{IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::fmt;
 use std::io::{self, Read, Write};
+use std::marker::PhantomData;
 use std::process::ExitCode;
 
 const VERIFY_CODEX: &str = "verify-codex";
 const IMPORT_CODEX: &str = "import-codex";
+const BIND_CODEX: &str = "bind-codex";
+const MAX_HEADER_BYTES: usize = 16_384;
+
+// Require named fields and let Serde see each key, including duplicates.
+struct Object<T>(T);
+struct Fields<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+    type Value = Object<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+        T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        input.deserialize_map(Fields::<T>(PhantomData))
+    }
+}
+
+// Only an omitted key gets the default. A present value must be a plain string.
+fn present_profile<'de, D: Deserializer<'de>>(input: D) -> Result<RolloutProfile, D::Error> {
+    let raw = String::deserialize(input)?;
+    RolloutProfile::deserialize(raw.into_deserializer())
+}
+
+// Only an omitted key gets the default. A present value must be a JSON boolean.
+fn present_bool<'de, D: Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
+    bool::deserialize(input)
+}
+
+fn write_telemetry(telemetry: &impl Serialize) -> bool {
+    let Ok(mut buf) = serde_json::to_vec(telemetry) else {
+        return false;
+    };
+    buf.push(b'\n');
+    let mut err = io::stderr().lock();
+    err.write_all(&buf).is_ok() && err.flush().is_ok()
+}
+
+#[derive(Clone, Copy, Default, ValueEnum)]
+enum ProfileArg {
+    #[default]
+    Strict,
+    Unified,
+}
+
+impl From<ProfileArg> for RolloutProfile {
+    fn from(value: ProfileArg) -> Self {
+        match value {
+            ProfileArg::Strict => Self::Strict,
+            ProfileArg::Unified => Self::Unified,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -31,6 +96,9 @@ enum Command {
     /// Convert one fictional Codex rollout on stdin to JSON Lines of note events.
     #[command(name = IMPORT_CODEX)]
     ImportCodex(import::Options),
+    /// Attach explicit structural links to one fictional Codex rollout on stdin without witnesses.
+    #[command(name = BIND_CODEX)]
+    BindCodex,
 }
 
 #[derive(clap::Args)]
@@ -58,6 +126,9 @@ struct Options {
     /// Refuse the query if the snapshot changed.
     #[arg(long)]
     generation: Option<String>,
+    /// Write one compact schema-1 operational telemetry JSON line to stderr on success.
+    #[arg(long)]
+    emit_telemetry: bool,
 }
 
 impl Options {
@@ -104,17 +175,22 @@ fn read_records(input: impl Read) -> Result<Vec<Record>, Error> {
     Ok(records)
 }
 
-fn execute(mode: Mode, options: Options) -> Result<Response, Error> {
+fn execute(mode: Mode, options: Options) -> Result<(Response, Option<QueryTelemetry>), Error> {
+    let emit_telemetry = options.emit_telemetry;
     let request = options.request(mode)?;
     let records = read_records(io::stdin().lock())?;
     let mut snapshot = Snapshot::default();
     snapshot.apply(&records)?;
-    snapshot.query(&request)
+    let (response, telemetry) = snapshot.query_with_telemetry(&request)?;
+    Ok((response, emit_telemetry.then_some(telemetry)))
 }
 
 mod import {
+    use super::{ProfileArg, write_telemetry};
     use oxi_agent_sessions::Record;
-    use oxi_agent_sessions::codex::{ImportError, ImportOptions, MAX_FILE_BYTES, import_rollout};
+    use oxi_agent_sessions::codex::{
+        ImportError, ImportOptions, MAX_FILE_BYTES, RolloutProfile, import_rollout_with_telemetry,
+    };
     use std::io::{self, Read, Write};
     use std::process::ExitCode;
 
@@ -133,9 +209,15 @@ mod import {
         /// Effective and observation tick for every event.
         #[arg(long)]
         tick: u64,
+        /// Rollout parser profile.
+        #[arg(long, value_enum, default_value_t = ProfileArg::Strict)]
+        profile: ProfileArg,
+        /// Write one compact schema-1 operational telemetry JSON line to stderr on success.
+        #[arg(long)]
+        emit_telemetry: bool,
     }
 
-    fn stage(records: &[Record]) -> Result<Vec<u8>, ImportError> {
+    pub(super) fn stage(records: &[Record]) -> Result<Vec<u8>, ImportError> {
         // import_rollout already checks the replay and the compact JSONL limits.
         // Finish serialization before writing the first byte to stdout.
         let mut batch = Vec::new();
@@ -146,7 +228,7 @@ mod import {
         Ok(batch)
     }
 
-    fn report(code: u8, reason: &'static str) -> ExitCode {
+    pub(super) fn report(code: u8, reason: &'static str) -> ExitCode {
         let mut err = io::stderr().lock();
         if writeln!(err, r#"{{"schema":1,"error":"{reason}"}}"#).is_err() || err.flush().is_err() {
             return ExitCode::from(3);
@@ -164,6 +246,8 @@ mod import {
     }
 
     pub(super) fn run(args: Options) -> ExitCode {
+        let emit_telemetry = args.emit_telemetry;
+        let profile = RolloutProfile::from(args.profile);
         let options = ImportOptions {
             origin: args.origin,
             revision: args.revision,
@@ -181,7 +265,8 @@ mod import {
         {
             return report(3, "io");
         }
-        let batch = match import_rollout(&bytes, &options).and_then(|file| stage(&file.records)) {
+        let (imported, telemetry) = import_rollout_with_telemetry(&bytes, &options, profile);
+        let batch = match imported.and_then(|file| stage(&file.records)) {
             Ok(batch) => batch,
             Err(error) => return fail(error),
         };
@@ -189,29 +274,145 @@ mod import {
         if out.write_all(&batch).is_err() || out.flush().is_err() {
             return report(3, "io");
         }
+        drop(out);
+        if emit_telemetry && !write_telemetry(&telemetry) {
+            return ExitCode::from(3);
+        }
+        ExitCode::SUCCESS
+    }
+}
+
+mod bind {
+    use super::import::{fail, report, stage};
+    use super::{MAX_HEADER_BYTES, Object, present_bool, present_profile, write_telemetry};
+    use oxi_agent_sessions::codex::{
+        BindTelemetry, ImportError, ImportOptions, MAX_FILE_BYTES, RolloutProfile, StructuralLink,
+        compose_structural_records_with_telemetry, import_rollout_with_telemetry,
+    };
+    use serde::Deserialize;
+    use std::io::{self, BufRead, Read, Write};
+    use std::process::ExitCode;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct BindHeader {
+        schema: u8,
+        #[serde(default, deserialize_with = "present_profile")]
+        profile: RolloutProfile,
+        #[serde(default, deserialize_with = "present_bool")]
+        emit_telemetry: bool,
+        origin: String,
+        revision: u32,
+        project: String,
+        scope: String,
+        tick: u64,
+        file_sha256: String,
+        links: Vec<Object<StructuralLink>>,
+    }
+
+    enum BindError {
+        Import(ImportError),
+        Io,
+    }
+
+    fn read_header(input: &mut impl BufRead) -> Result<BindHeader, BindError> {
+        let mut bytes = Vec::new();
+        input
+            .take(MAX_HEADER_BYTES as u64 + 1)
+            .read_until(b'\n', &mut bytes)
+            .map_err(|_| BindError::Io)?;
+        if bytes.last() != Some(&b'\n') {
+            return Err(if bytes.len() > MAX_HEADER_BYTES {
+                BindError::Import(ImportError::Limit)
+            } else {
+                BindError::Import(ImportError::InvalidInput)
+            });
+        }
+        bytes.pop();
+        if bytes.contains(&b'\r') {
+            return Err(BindError::Import(ImportError::InvalidInput));
+        }
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| BindError::Import(ImportError::InvalidInput))?;
+        let Object(header) = serde_json::from_str::<Object<BindHeader>>(text)
+            .map_err(|_| BindError::Import(ImportError::InvalidInput))?;
+        if header.schema != 1 {
+            return Err(BindError::Import(ImportError::InvalidInput));
+        }
+        Ok(header)
+    }
+
+    fn execute(mut input: impl BufRead) -> Result<(Vec<u8>, Option<BindTelemetry>), BindError> {
+        let header = read_header(&mut input)?;
+        let emit_telemetry = header.emit_telemetry;
+        let options = ImportOptions {
+            origin: header.origin,
+            revision: header.revision,
+            project: header.project,
+            scope: header.scope,
+            tick: header.tick,
+        };
+        let links: Vec<StructuralLink> =
+            header.links.into_iter().map(|Object(link)| link).collect();
+        let mut bytes = Vec::new();
+        input
+            .take(MAX_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| BindError::Io)?;
+        let (imported, import_telemetry) =
+            import_rollout_with_telemetry(&bytes, &options, header.profile);
+        let imported = imported.map_err(BindError::Import)?;
+        let (records, bind_telemetry) = compose_structural_records_with_telemetry(
+            &imported,
+            &header.file_sha256,
+            &links,
+            import_telemetry,
+        );
+        let records = records.map_err(BindError::Import)?;
+        let batch = stage(&records).map_err(BindError::Import)?;
+        Ok((batch, emit_telemetry.then_some(bind_telemetry)))
+    }
+
+    pub(super) fn run() -> ExitCode {
+        let (batch, telemetry) = match execute(io::stdin().lock()) {
+            Ok(result) => result,
+            Err(BindError::Import(error)) => return fail(error),
+            Err(BindError::Io) => return report(3, "io"),
+        };
+        let mut out = io::stdout().lock();
+        if out.write_all(&batch).is_err() || out.flush().is_err() {
+            return report(3, "io");
+        }
+        drop(out);
+        if let Some(telemetry) = telemetry
+            && !write_telemetry(&telemetry)
+        {
+            return ExitCode::from(3);
+        }
         ExitCode::SUCCESS
     }
 }
 
 mod verify {
+    use super::{MAX_HEADER_BYTES, Object, present_bool, present_profile, write_telemetry};
     use oxi_agent_sessions::codex::{
-        Binding, Candidate, Gap, MAX_FILE_BYTES, Offsets, check_bytes,
+        Binding, Candidate, Gap, MAX_FILE_BYTES, Offsets, RolloutProfile, VerifyTelemetry,
+        check_bytes_with_telemetry,
     };
-    use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
-    use serde::{Deserialize, Deserializer, Serialize};
+    use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
-    use std::fmt;
     use std::io::{self, BufRead, Read, Write};
-    use std::marker::PhantomData;
     use std::num::NonZeroU64;
     use std::process::ExitCode;
-
-    const MAX_HEADER_BYTES: usize = 16_384;
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Header {
         schema: u8,
+        #[serde(default, deserialize_with = "present_profile")]
+        profile: RolloutProfile,
+        #[serde(default, deserialize_with = "present_bool")]
+        emit_telemetry: bool,
         binding: Binding,
         candidates: Vec<Object<Source>>,
     }
@@ -233,32 +434,16 @@ mod verify {
         }
     }
 
-    // Require named fields and let Serde see each key, including duplicates.
-    struct Object<T>(T);
-    struct Fields<T>(PhantomData<T>);
-
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
-        type Value = Object<T>;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a JSON object")
-        }
-
-        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-            T::deserialize(MapAccessDeserializer::new(map)).map(Object)
-        }
-    }
-
-    impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-        fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-            input.deserialize_map(Fields::<T>(PhantomData))
-        }
-    }
-
     enum Failure {
         InvalidHeader,
         Io,
-        Unknown(Gap),
+    }
+
+    enum Outcome {
+        Match(Offsets, Option<VerifyTelemetry>),
+        Unknown(Gap, Option<VerifyTelemetry>),
+        InvalidHeader,
+        Io,
     }
 
     fn read_header(input: &mut impl BufRead) -> Result<Header, Failure> {
@@ -285,15 +470,21 @@ mod verify {
         Ok(header)
     }
 
-    fn check(mut input: impl BufRead) -> Result<Offsets, Failure> {
-        let header = read_header(&mut input)?;
+    fn check(mut input: impl BufRead) -> Outcome {
+        let header = match read_header(&mut input) {
+            Ok(header) => header,
+            Err(Failure::InvalidHeader) => return Outcome::InvalidHeader,
+            Err(Failure::Io) => return Outcome::Io,
+        };
         let mut bytes = Vec::new();
         // Only a unique candidate has a payload. Leave the stream alone otherwise.
-        if header.candidates.len() == 1 {
-            input
+        if header.candidates.len() == 1
+            && input
                 .take(MAX_FILE_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)
-                .map_err(|_| Failure::Io)?;
+                .is_err()
+        {
+            return Outcome::Io;
         }
         let candidates: Vec<_> = header
             .candidates
@@ -304,7 +495,13 @@ mod verify {
                 bytes: &bytes,
             })
             .collect();
-        check_bytes(&header.binding, &candidates).map_err(Failure::Unknown)
+        let (result, telemetry) =
+            check_bytes_with_telemetry(&header.binding, &candidates, header.profile);
+        let telemetry = header.emit_telemetry.then_some(telemetry);
+        match result {
+            Ok(offsets) => Outcome::Match(offsets, telemetry),
+            Err(gap) => Outcome::Unknown(gap, telemetry),
+        }
     }
 
     fn unknown(reason: impl Serialize) -> Value {
@@ -312,9 +509,8 @@ mod verify {
     }
 
     pub(super) fn run() -> ExitCode {
-        let result = check(io::stdin().lock());
-        let (code, response) = match result {
-            Ok(offsets) => (
+        let (code, response, telemetry) = match check(io::stdin().lock()) {
+            Outcome::Match(offsets, telemetry) => (
                 0,
                 json!({
                     "schema": 1,
@@ -323,13 +519,20 @@ mod verify {
                     "decoded": offsets.decoded,
                     "raw": offsets.raw,
                 }),
+                telemetry,
             ),
-            Err(Failure::Unknown(gap)) => (1, unknown(gap)),
-            Err(Failure::InvalidHeader) => (2, unknown("invalid_header")),
-            Err(Failure::Io) => (3, unknown("io")),
+            Outcome::Unknown(gap, telemetry) => (1, unknown(gap), telemetry),
+            Outcome::InvalidHeader => (2, unknown("invalid_header"), None),
+            Outcome::Io => (3, unknown("io"), None),
         };
         let mut out = io::stdout().lock();
         if writeln!(out, "{response}").is_err() || out.flush().is_err() {
+            return ExitCode::from(3);
+        }
+        drop(out);
+        if let Some(telemetry) = telemetry
+            && !write_telemetry(&telemetry)
+        {
             return ExitCode::from(3);
         }
         ExitCode::from(code)
@@ -341,13 +544,17 @@ fn main() -> ExitCode {
     let mut args = std::env::args_os();
     let command = args.nth(1);
     let verifying = command.as_ref().is_some_and(|arg| arg == VERIFY_CODEX);
+    let binding = command.as_ref().is_some_and(|arg| arg == BIND_CODEX);
+    let extra_arg = args.next().is_some();
     let result = match Cli::try_parse() {
-        _ if verifying && args.next().is_some() => Err(Error::InvalidQuery),
+        _ if verifying && extra_arg => Err(Error::InvalidQuery),
+        _ if binding && extra_arg => return import::fail(ImportError::InvalidOptions),
         Ok(cli) => match cli.command {
             Command::Search(options) => execute(Mode::Search, options),
             Command::Trace(options) => execute(Mode::Trace, options),
             Command::VerifyCodex => return verify::run(),
             Command::ImportCodex(options) => return import::run(options),
+            Command::BindCodex => return bind::run(),
         },
         Err(error)
             if matches!(
@@ -364,18 +571,23 @@ fn main() -> ExitCode {
         Err(_) if command.as_ref().is_some_and(|arg| arg == IMPORT_CODEX) => {
             return import::fail(ImportError::InvalidOptions);
         }
+        Err(_) if binding => {
+            return import::fail(ImportError::InvalidOptions);
+        }
         Err(_) => Err(Error::InvalidQuery),
     };
     // Do not echo input, identifiers or parse errors on either stream.
     let mut out = io::stdout().lock();
-    let (code, written) = match result {
-        Ok(response) => (
+    let (code, written, telemetry) = match result {
+        Ok((response, telemetry)) => (
             ExitCode::SUCCESS,
             serde_json::to_writer(&mut out, &response),
+            telemetry,
         ),
         Err(error) => (
             ExitCode::from(2),
             serde_json::to_writer(&mut out, &serde_json::json!({"schema":1,"error":error})),
+            None,
         ),
     };
     if written.is_err() || writeln!(out).is_err() || out.flush().is_err() {
@@ -384,6 +596,12 @@ fn main() -> ExitCode {
         } else {
             ExitCode::FAILURE
         };
+    }
+    drop(out);
+    if let Some(telemetry) = telemetry
+        && !write_telemetry(&telemetry)
+    {
+        return ExitCode::FAILURE;
     }
     code
 }
