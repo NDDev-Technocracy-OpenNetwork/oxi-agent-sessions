@@ -272,10 +272,10 @@ fn assert_closed_telemetry_json(stderr: &[u8], allowed_enums: &[&str], canaries:
         "telemetry must contain zero path separators: {line}"
     );
     let lower = line.to_ascii_lowercase();
-    for canary in canaries {
+    for (index, canary) in canaries.iter().enumerate() {
         assert!(
             !line.contains(canary) && !lower.contains(&canary.to_ascii_lowercase()),
-            "telemetry leaked canary {canary:?}: {line}"
+            "telemetry leaked canary index {index}"
         );
     }
 
